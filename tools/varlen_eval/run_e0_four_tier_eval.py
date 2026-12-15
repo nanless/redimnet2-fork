@@ -267,7 +267,10 @@ def _infer_wavs_batched(
     # Separate >16s outliers (single-utt exact) from <=16s clips (batched)
     by_len: Dict[int, List[Tuple[str, np.ndarray]]] = defaultdict(list)
     long_items: List[Tuple[str, np.ndarray]] = []
+    min_samples = 4000  # 0.25s @ 16 kHz (minimum receptive width for B6 conv 1x4)
     for k, w in wav_items:
+        if len(w) < min_samples:
+            w = np.pad(w, (0, min_samples - len(w)), mode="constant").astype(np.float32, copy=False)
         if len(w) > long_cutoff:
             long_items.append((k, w))
         else:
