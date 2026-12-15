@@ -5,7 +5,7 @@ import torch.nn.functional as F
 from torch.distributions import Beta
 
 
-def rms_normalize(X, eps=1e-8):
+def rms_normalize(X, eps=1e-8, lengths=None):
     """Per-sample RMS (energy) normalization to unit power.
 
     Mixup/Cutmix combine two source utterances. If one source is much louder than
@@ -17,11 +17,23 @@ def rms_normalize(X, eps=1e-8):
     change, so normalizing to unit RMS is benign downstream.
 
     Normalizes over all non-batch dimensions, so it works for raw waveforms shaped
-    (B, T) or (B, 1, T) as well as 2D feature maps.
+    (B, T) or (B, 1, T) as well as 2D feature maps. When ``lengths`` is supplied,
+    RMS is computed strictly over each utterance's real prefix and padded tails
+    remain zero.
     """
     bs = X.shape[0]
-    rms = X.reshape(bs, -1).pow(2).mean(dim=1, keepdim=True).clamp_min(eps).sqrt()
-    return X / rms.reshape([bs] + [1] * (X.dim() - 1))
+    if lengths is None:
+        rms = X.reshape(bs, -1).pow(2).mean(dim=1, keepdim=True).clamp_min(eps).sqrt()
+        return X / rms.reshape([bs] + [1] * (X.dim() - 1))
+    T = X.shape[-1]
+    lengths_t = torch.as_tensor(lengths, device=X.device, dtype=torch.long).clamp(min=1, max=T)
+    mask = (torch.arange(T, device=X.device).unsqueeze(0) < lengths_t.unsqueeze(1)).to(X.dtype)
+    mask_nd = mask.reshape([bs] + [1] * (X.dim() - 2) + [T])
+    x_masked = X * mask_nd
+    other_dims = max(1, X.numel() // max(1, bs * T))
+    denom = (lengths_t.to(X.dtype) * float(other_dims)).clamp_min(1.0)
+    rms = (x_masked.reshape(bs, -1).pow(2).sum(dim=1) / denom).clamp_min(eps).sqrt()
+    return x_masked / rms.reshape([bs] + [1] * (X.dim() - 1))
 
 
 class Cutmix(nn.Module):
@@ -30,7 +42,7 @@ class Cutmix(nn.Module):
         self.beta_distribution = Beta(mix_beta, mix_beta)
         self.energy_normalized = energy_normalized
 
-    def forward(self, X, Y, weight=None):
+    def forward(self, X, Y, weight=None, lengths=None):
         bs = X.shape[0]
 
         n_dims = len(X.shape)
@@ -47,26 +59,44 @@ class Cutmix(nn.Module):
         # Equalize source energies so the duration-fraction label is a valid proxy
         # for each speaker's contribution to the pooled embedding.
         if self.energy_normalized:
-            X = rms_normalize(X)
+            X = rms_normalize(X, lengths=lengths)
 
         # Generate permutation and mix coefficients
-        perm = torch.randperm(bs)
+        perm = torch.randperm(bs, device=X.device)
+        self.last_perm = perm
         coeffs = self.beta_distribution.sample((bs,)).to(X.device).to(X.dtype)
 
         _, T = X.size()
 
         cut_ratios = coeffs
-        cut_froms = (T * cut_ratios).round().long()
-
         Y_cutmix = Y.clone()
         X_cutmix = X.clone()
-        for i in range(bs):
-            cut_from = cut_froms[i].item()
-            # Replace the segment from cut_from to end with the corresponding segment from another sample
-            X_cutmix[i, cut_from:T] = X[perm[i], cut_from:T]
+        if lengths is None:
+            self.last_lengths = None
+            cut_froms = (T * cut_ratios).round().long()
+            for i in range(bs):
+                cut_from = cut_froms[i].item()
+                # Replace the segment from cut_from to end with the corresponding segment from another sample
+                X_cutmix[i, cut_from:T] = X[perm[i], cut_from:T]
 
-            # Mix the labels proportionally
-            Y_cutmix[i] = cut_ratios[i] * Y[i] + (1 - cut_ratios[i]) * Y[perm[i]]
+                # Mix the labels proportionally
+                Y_cutmix[i] = cut_ratios[i] * Y[i] + (1 - cut_ratios[i]) * Y[perm[i]]
+        else:
+            lengths_t = torch.as_tensor(lengths, device=X.device, dtype=torch.long).clamp(min=1, max=T)
+            out_lengths = torch.empty_like(lengths_t)
+            for i in range(bs):
+                l_i = int(lengths_t[i].item())
+                l_p = int(lengths_t[perm[i]].item())
+                l_eff = min(l_i, l_p)
+                cut_from = int(round(l_eff * float(cut_ratios[i].item())))
+                cut_from = max(0, min(l_eff, cut_from))
+                X_cutmix[i, cut_from:l_eff] = X[perm[i], cut_from:l_eff]
+                if l_eff < T:
+                    X_cutmix[i, l_eff:T] = 0.0
+                out_lengths[i] = l_eff
+                ratio = float(cut_from) / float(max(l_eff, 1))
+                Y_cutmix[i] = ratio * Y[i] + (1.0 - ratio) * Y[perm[i]]
+            self.last_lengths = out_lengths
 
         # Unsqueeze the input back to the original shape if it was squeezed
         if unsqueeze:
@@ -89,7 +119,8 @@ class Mixup(nn.Module):
 
         bs = X.shape[0]
         n_dims = len(X.shape)
-        perm = torch.randperm(bs)
+        perm = torch.randperm(bs, device=X.device)
+        self.last_perm = perm
         coeffs = self.beta_distribution.rsample(torch.Size((bs,))).to(X.device).to(X.dtype)
 
         # Energy-normalize each source so the mix coefficient is a faithful
@@ -146,7 +177,8 @@ class MixCutUp(nn.Module):
             X = rms_normalize(X)
 
         # Generate permutation and mix coefficients
-        perm = torch.randperm(bs)
+        perm = torch.randperm(bs, device=X.device)
+        self.last_perm = perm
         coeffs_mixup = self.mixup_beta_distribution.sample((bs,)).to(X.device).to(X.dtype)
         coeffs_cutmix = self.cutmix_beta_distribution.sample((bs,)).to(X.device).to(X.dtype)
 
@@ -232,6 +264,7 @@ class OverlapMix(nn.Module):
 
         # Generate permutation and mix coefficients
         perm = torch.randperm(bs, device=device)
+        self.last_perm = perm
         u = torch.rand(bs, device=device)
         if self.energy_normalized:
             # Legacy: unit-RMS sources, speaker 0 attenuated by scale.

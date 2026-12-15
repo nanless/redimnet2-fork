@@ -22,8 +22,11 @@ from redimnet2.layers.masking import (
     MaskDownConv2d,
     MaskResample,
     MaskSequential,
+    MaskedBatchNorm1d,
+    MaskedBatchNorm2d,
     MaskedGroupNorm,
     _MaskPassthrough,
+    ensure_nonempty,
     rezero,
     make_sample_mask,
     sample_lengths,
@@ -321,9 +324,9 @@ class ReDimNet2(nn.Module):
 
             if conv_exp != 1:
                 _group_divisor = group_divisor
-                layers.append(nn.Sequential(
+                layers.append(MaskSequential(
                     nn.Conv2d(int(c*conv_exp), c, kernel_size=1, stride=1, padding='same'),
-                    nn.BatchNorm2d(c, eps=1e-6)
+                    MaskedBatchNorm2d(c, eps=1e-6)
                 ))
 
             has_dual = self.dual_agg and att_block_red is not None
@@ -412,7 +415,11 @@ class ReDimNet2(nn.Module):
                 x_pre, mask = pre(prev_outs_1d, mask)
                 x_2d, mask_2d = up_2d(x_pre, mask)
                 x_2d = rezero(x_2d, mask_2d)
-                x_1d, _ = up_1d(blk_1d(x_pre), mask)
+                if getattr(blk_1d, 'mask_aware', False):
+                    x_1d_pre, mask_1d = blk_1d(x_pre, mask)
+                else:
+                    x_1d_pre, mask_1d = blk_1d(x_pre), mask
+                x_1d, _ = up_1d(x_1d_pre, mask_1d)
             return [x_2d, x_1d]
         stage = getattr(self,f'stage{stage_ind}')
         if mask is None:
@@ -455,20 +462,13 @@ class ReDimNet2(nn.Module):
             #
             # 被截掉的不足 time_stride 帧（最多 3 帧，约 30 毫秒）本来就是
             # 旧行为一直丢弃的部分，不是这次新引入的损失。
-            if T % self.time_stride:
-                T_keep = (T // self.time_stride) * self.time_stride
-                inp = inp[:, :, :, :T_keep]
-                if mask is not None:
-                    # 掩码要跟着一起截，否则会与特征图错位，
-                    # 后面的统计量就会把真实帧误当补零帧排除掉。
-                    #
-                    # 这里要用 `...`（省略号）把最后那维留出来。
-                    # 掩码到这一步已经是 4 维的 `(B,1,1,T)`，写 `mask[:, :, :T_keep]`
-                    # 切的是第 2 维——那一维是频率轴、长度是 1——等于什么都没做：
-                    # 输入被截短了、掩码没截，两者就错位了。
-                    # （今天走不到这里，因为 ReDimNet2Wrap 已经提前把两者一起截到
-                    #  time_stride 的整数倍；但这个写法仍有隐患，改成 `...` 才是对的。）
-                    mask = mask[..., :T_keep]
+            # Unconditional stride truncation avoids Python-branch baking during ONNX trace.
+            T_keep = (T // self.time_stride) * self.time_stride
+            if not torch.jit.is_tracing() and T_keep == 0:
+                T_keep = T
+            inp = inp[:, :, :, :T_keep]
+            if mask is not None:
+                mask = mask[..., :T_keep]
             if mask is None:
                 x = self.stem(inp)
                 if self.agg_gnorm:
@@ -599,7 +599,7 @@ class ReDimNet2Wrap(nn.Module):
         self.pad_right_samples = pad_right_samples
         self.before_pool_offset = before_pool_offset
         self.pool_out_dim = self.pool.get_out_dim()
-        self.bn = nn.BatchNorm1d(self.pool_out_dim)
+        self.bn = MaskedBatchNorm1d(self.pool_out_dim)
         self.linear = nn.Linear(self.pool_out_dim, embed_dim)
         self.embed_dim = embed_dim
         self.emb_bn = emb_bn
@@ -657,6 +657,17 @@ class ReDimNet2Wrap(nn.Module):
             if T_keep != x.size(-1):
                 x = x[..., :T_keep]
                 mask = mask[..., :T_keep]
+            # Snap each utterance's valid frame prefix to a multiple of total_stride
+            # so shallow (stride=1) and deep (stride=total_stride) stages agree exactly
+            # with unpadded single-utterance execution.
+            if total_stride > 1:
+                T_cur = mask.size(-1)
+                valid_counts = (mask > 0.5).sum(dim=-1, keepdim=True)
+                snapped = (valid_counts // total_stride) * total_stride
+                snapped = torch.where(snapped > 0, snapped, valid_counts.clamp_min(1))
+                frame_idx = torch.arange(T_cur, device=mask.device).view((1,) * (mask.ndim - 1) + (T_cur,))
+                mask = (frame_idx < snapped).to(mask.dtype)
+                x = x * mask
         # print(f"spec : {x.size()}")
         if self.return_all_outputs:
             out, all_outs_1d = self.backbone(x, mask)
@@ -670,6 +681,7 @@ class ReDimNet2Wrap(nn.Module):
             out = out[:,:,self.before_pool_offset:]
             if mask is not None:
                 mask = mask[..., self.before_pool_offset:]
+                mask = ensure_nonempty(mask)
         if mask is None:
             out = self.bn(self.pool(out))
         else:

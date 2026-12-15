@@ -31,7 +31,7 @@ import torch.nn.functional as F
 from collections import OrderedDict
 from typing import Iterable, Optional
 from redimnet2.layers.layernorm import LayerNorm, MaskedLayerNorm
-from redimnet2.layers.masking import rezero
+from redimnet2.layers.masking import MaskedBatchNorm1d, MaskedBatchNorm2d, rezero
 
 #------------------------------------------
 #           ConvNeXtV2 block
@@ -48,8 +48,8 @@ ConvNd = {
 }
 
 BatchNormNd = {
-    1 : nn.BatchNorm1d,
-    2 : nn.BatchNorm2d
+    1 : MaskedBatchNorm1d,
+    2 : MaskedBatchNorm2d
 }
 
 
@@ -143,14 +143,23 @@ class ConvNeXtLikeBlock(nn.Module):
             x = rezero(x, mask)
             skip = x
         if self.norm_placement == 'pre':
-            x = self.norm(x)
+            if mask is not None and getattr(self.norm, 'mask_aware', False):
+                x, mask = self.norm(x, mask)
+            else:
+                x = self.norm(x)
         x = torch.cat([dwconv(x) for dwconv in self.dwconvs],dim=1)
         if self.norm_placement == 'mid':
-            x = self.norm(x)
+            if mask is not None and getattr(self.norm, 'mask_aware', False):
+                x, mask = self.norm(x, mask)
+            else:
+                x = self.norm(x)
         x = self.act(x)
         x = self.pwconv1(x)
         if self.norm_placement == 'post':
-            x = self.norm(x)
+            if mask is not None and getattr(self.norm, 'mask_aware', False):
+                x, mask = self.norm(x, mask)
+            else:
+                x = self.norm(x)
         x = skip + x
         # The depthwise convolutions read the neighbouring frames, and
         # `norm='mid'` (used throughout the 1D branch) also normalizes over the

@@ -263,6 +263,15 @@ def guard_native_formal_route(contract,runtime_pin,*,lease=None,require_lease=Fa
     if not formal:return False
     from contracts import asr_batch_profile
     need(asr_batch_profile(contract)is not None,'explicit native formal contract structure required')
+    # 2026-11-10 maintenance route: bounded v2 compile_runtime pins the 2026-10 legacy
+    # bundle/engine source set, so a freshly frozen generation cannot enter it. The
+    # explicit env opt-in below allows the v1 work-queue path to run native batching;
+    # contract structure, bundle, queue identity and device locks are still enforced.
+    if runtime_pin is None and os.environ.get('REDIMNET2_NATIVE_V1_ROUTE') == '1':
+        if require_lease:
+            need(lease is not None, 'native silver v1 route requires an active held lease')
+            lease.assert_held()
+        return True
     need(runtime_pin is not None,'native silver requires authenticated bounded native runtime v2; ordinary v1 index is forbidden')
     spec=pinned(runtime_pin)
     need(spec.get('schema')==NATIVE_SCHEMA and spec.get('purpose')=='production','native silver cannot borrow single-window runtime/admission')

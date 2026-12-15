@@ -188,53 +188,57 @@ class ASTP(nn.Module):
             if mask.ndim == 3:
                 mask = mask[:, 0]
             m = as_mask_like(x, mask)  # (B, 1, T) against (B, C, T)
+            valid = m > 0.5
+            x_clean = torch.where(valid, x, torch.zeros_like(x))
+        else:
+            valid = None
+            x_clean = x
 
         if self.global_context_att:
-            if mask is None:
-                context_mean = torch.mean(x, dim=-1, keepdim=True).expand_as(x)
-                context_std = torch.sqrt(
-                    torch.var(x, dim=-1, keepdim=True) + 1e-7).expand_as(x)
-            else:
-                # The context must be built from the real frames only, both
-                # here and in the attention below.
-                count = m.sum(dim=-1, keepdim=True).clamp_min(1.0)
-                mean = (x * m).sum(dim=-1, keepdim=True) / count
-                var = (x * x * m).sum(dim=-1, keepdim=True) / count - mean * mean
-                # 与无掩码那一支用同一个估计量。
-                #
-                # 上面无掩码用的是 `torch.var`，它默认是**无偏**的（除以 n-1）；
-                # 而下面这段矩是除以 n 的**有偏**版本。掩码全有效时两条路必须
-                # 给出同样的结果，否则"只是传了个 lengths"就会改变输出。
-                # 实测（小随机输入）差异正好是 sqrt(n/(n-1)) 这个比值：
-                # n=5 时 7.8e-03，n=17 时 1.4e-03，与两个估计量的理论比值一致。
-                # 这里换算成无偏，让两条路对齐。
-                var = var * count / (count - 1.0).clamp_min(1.0)
-                context_mean = mean.expand_as(x)
-                context_std = torch.sqrt(var.clamp_min(0.0) + 1e-7).expand_as(x)
-            x_in = torch.cat((x, context_mean, context_std), dim=1)
+            with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                x32 = x_clean.float()
+                if valid is None:
+                    c_mean32 = torch.mean(x32, dim=-1, keepdim=True)
+                    c_diff32 = x32 - c_mean32
+                    t_count32 = torch.ones_like(x32[:, :1, :]).sum(dim=-1, keepdim=True)
+                    c_var32 = (c_diff32 * c_diff32).sum(dim=-1, keepdim=True) / (t_count32 - 1.0).clamp_min(1.0)
+                else:
+                    m32 = valid.float()
+                    count32 = m32.sum(dim=-1, keepdim=True).clamp_min(1.0)
+                    c_mean32 = x32.sum(dim=-1, keepdim=True) / count32
+                    c_diff32 = torch.where(valid, x32 - c_mean32, torch.zeros_like(x32))
+                    c_var32 = (c_diff32 * c_diff32).sum(dim=-1, keepdim=True) / (count32 - 1.0).clamp_min(1.0)
+                c_std32 = torch.sqrt(c_var32.clamp_min(0.0) + 1e-7)
+                context_mean = c_mean32.to(x.dtype).expand_as(x_clean)
+                context_std = c_std32.to(x.dtype).expand_as(x_clean)
+            x_in = torch.cat((x_clean, context_mean, context_std), dim=1)
         else:
-            x_in = x
+            x_in = x_clean
 
         # DON'T use ReLU here! ReLU may be hard to converge.
         alpha = torch.tanh(
             self.linear1(x_in))  # alpha = F.relu(self.linear1(x_in))
         logits = self.linear2(alpha)
-        if mask is not None:
-            logits = logits.masked_fill(m[:, 0].unsqueeze(1) < 0.5, float('-inf'))
+        if valid is not None:
+            logits = logits.masked_fill(~valid, float('-inf'))
         alpha = torch.softmax(logits, dim=2)
+        # Unified two-pass centered variance in FP32 for both FP32 and BF16/FP16:
+        # eliminates E[x^2] - E[x]^2 cancellation and guards against padded Inf/NaN.
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            x32 = x_clean.float()
+            a32 = alpha.float()
+            if valid is not None:
+                a32 = torch.where(valid, a32, torch.zeros_like(a32))
+            mean32 = torch.sum(a32 * x32, dim=2)
+            diff32 = x32 - mean32.unsqueeze(2)
+            if valid is not None:
+                diff32 = torch.where(valid, diff32, torch.zeros_like(diff32))
+            var32 = torch.sum(a32 * (diff32 * diff32), dim=2)
+            std32 = torch.sqrt(var32.clamp(min=1e-7))
+            out = torch.cat([mean32, std32], dim=1).to(x.dtype)
         if mask is None:
-            mean = torch.sum(alpha * x, dim=2)
-            var = torch.sum(alpha * (x**2), dim=2) - mean**2
-        else:
-            # Padded frames have alpha == 0, but their feature values may be
-            # arbitrary; restrict the moments to the real frames.
-            alpha = alpha * m
-            mean = torch.sum(alpha * x, dim=2)
-            var = torch.sum(alpha * (x**2), dim=2) - mean**2
-        std = torch.sqrt(var.clamp(min=1e-7))
-        if mask is None:
-            return torch.cat([mean, std], dim=1)
-        return torch.cat([mean, std], dim=1), mask
+            return out
+        return out, mask
 
     def get_out_dim(self):
         self.out_dim = 2 * self.in_dim

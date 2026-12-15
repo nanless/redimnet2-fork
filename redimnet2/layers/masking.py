@@ -178,11 +178,12 @@ def mask_mean(x, mask, dim):
 
 
 def mask_var(x, mask, dim, mean=None):
-    """Biased variance of ``x`` over ``dim`` counting only valid positions."""
+    """Biased two-pass centered variance of ``x`` over ``dim`` counting only valid positions."""
     if mean is None:
         mean = mask_mean(x, mask, dim)
     count = mask.sum(dim=dim, keepdim=True).clamp_min(1.0)
-    return (x * x * mask).sum(dim=dim, keepdim=True) / count - mean * mean
+    diff = (x - mean) * mask
+    return (diff * diff).sum(dim=dim, keepdim=True) / count
 
 
 class MaskAware(nn.Module):
@@ -196,6 +197,7 @@ class MaskAware(nn.Module):
 
 
 class MaskSequential(nn.Sequential):
+    mask_aware = True
     """An ``nn.Sequential`` that threads a frame mask through its children.
 
     With ``mask=None`` this is an ordinary ``nn.Sequential``, down to the order
@@ -265,6 +267,197 @@ class MaskResample(nn.Module):
         return f"factor={self.factor}"
 
 
+
+
+class _MaskedBatchNormMixin:
+    """BatchNorm mixin whose statistics ignore zero-padded frames.
+
+    Plain subclass of ``nn.BatchNorm{1,2}d``, so parameter names, buffer names,
+    and checkpoint keys are 100% identical.  When ``mask is None`` and
+    ``enable_batch_renorm`` is False, delegates directly to ``super().forward``
+    for bit-for-bit identical inference and ONNX export.
+    """
+
+    mask_aware = True
+
+    def _init_masked_bn_attrs(self):
+        self.enable_batch_renorm = False
+        self.renorm_rmax = 1.5
+        self.renorm_dmax = 0.5
+        self.momentum_scale = 1.0
+        self.sync_bn = False
+
+    def _forward_masked_bn(self, x, mask=None):
+        needs_custom_unmasked = (
+            self.training
+            and self.track_running_stats
+            and (
+                getattr(self, "enable_batch_renorm", False)
+                or float(getattr(self, "momentum_scale", 1.0)) != 1.0
+                or getattr(self, "sync_bn", False)
+            )
+        )
+        if mask is None and not needs_custom_unmasked:
+            return super().forward(x)
+
+        orig_dtype = x.dtype
+        x32 = x.float()
+        c = x32.size(1)
+        stat_shape = (1, c) + (1,) * (x32.ndim - 2)
+        reduce_dims = (0,) + tuple(range(2, x32.ndim))
+
+        if mask is not None:
+            m32 = as_mask_like(x32, mask).to(torch.float32)
+            spatial_per_frame = 1
+            for d in range(2, x32.ndim - 1):
+                if m32.size(d) == 1:
+                    spatial_per_frame *= x32.size(d)
+            count = (m32.sum() * spatial_per_frame).clamp_min(1.0)
+        else:
+            m32 = None
+            count = torch.tensor(float(x32.numel() // c), device=x32.device, dtype=torch.float32)
+
+        if self.training or not self.track_running_stats:
+            use_sync = (
+                getattr(self, "sync_bn", False)
+                and torch.distributed.is_available()
+                and torch.distributed.is_initialized()
+                and torch.distributed.get_world_size() > 1
+            )
+            sum_x = (x32 * m32).sum(dim=reduce_dims) if m32 is not None else x32.sum(dim=reduce_dims)
+            if use_sync:
+                # Differentiable cross-rank stat sync so dL/dmean and dL/dvar match single-batch BN exactly.
+                import torch.distributed.nn.functional as dist_fn
+                cnt_all = count.detach().clone()
+                torch.distributed.all_reduce(cnt_all, op=torch.distributed.ReduceOp.SUM)
+                denom_all = cnt_all.clamp_min(1.0)
+                sum_x_all = dist_fn.all_reduce(sum_x, op=torch.distributed.ReduceOp.SUM)
+                mean = sum_x_all / denom_all
+                diff = (x32 - mean.view(stat_shape)) * m32 if m32 is not None else (x32 - mean.view(stat_shape))
+                sum_sq = (diff * diff).sum(dim=reduce_dims)
+                sum_sq_all = dist_fn.all_reduce(sum_sq, op=torch.distributed.ReduceOp.SUM)
+                var_biased = sum_sq_all / denom_all
+                count = cnt_all
+            else:
+                denom = count.clamp_min(1.0)
+                mean = sum_x / denom
+                diff = (x32 - mean.view(stat_shape)) * m32 if m32 is not None else (x32 - mean.view(stat_shape))
+                var_biased = (diff * diff).sum(dim=reduce_dims) / denom
+            denom_unbiased = (count - 1.0).clamp_min(1.0)
+            var_unbiased = var_biased * (count / denom_unbiased)
+
+            std = torch.sqrt(var_biased.clamp_min(0.0) + self.eps)
+            if getattr(self, "enable_batch_renorm", False) and self.track_running_stats:
+                r_mean = self.running_mean.float()
+                r_std = torch.sqrt(self.running_var.float().clamp_min(0.0) + self.eps)
+                rmax = float(getattr(self, "renorm_rmax", 1.5))
+                dmax = float(getattr(self, "renorm_dmax", 0.5))
+                r = (std / r_std).detach().clamp(1.0 / rmax, rmax)
+                d = ((mean - r_mean) / r_std).detach().clamp(-dmax, dmax)
+                xn = ((x32 - mean.view(stat_shape)) / std.view(stat_shape)) * r.view(stat_shape) + d.view(stat_shape)
+            else:
+                xn = (x32 - mean.view(stat_shape)) / std.view(stat_shape)
+
+            if self.training and self.track_running_stats:
+                with torch.no_grad():
+                    if self.num_batches_tracked is not None:
+                        self.num_batches_tracked.add_(1)
+                    if self.momentum is None:
+                        exp_avg = 1.0 / float(self.num_batches_tracked)
+                    else:
+                        exp_avg = float(self.momentum) * float(getattr(self, "momentum_scale", 1.0))
+                    self.running_mean.mul_(1.0 - exp_avg).add_(mean.to(self.running_mean.dtype), alpha=exp_avg)
+                    self.running_var.mul_(1.0 - exp_avg).add_(var_unbiased.to(self.running_var.dtype), alpha=exp_avg)
+        else:
+            mean = self.running_mean.float()
+            std = torch.sqrt(self.running_var.float().clamp_min(0.0) + self.eps)
+            xn = (x32 - mean.view(stat_shape)) / std.view(stat_shape)
+
+        if self.affine:
+            xn = xn * self.weight.float().view(stat_shape) + self.bias.float().view(stat_shape)
+
+        out = xn.to(orig_dtype)
+        if mask is None:
+            return out
+        return out * m32.to(orig_dtype), mask
+
+
+class MaskedBatchNorm1d(_MaskedBatchNormMixin, nn.BatchNorm1d):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._init_masked_bn_attrs()
+
+    def forward(self, x, mask=None):
+        return self._forward_masked_bn(x, mask)
+
+
+class MaskedBatchNorm2d(_MaskedBatchNormMixin, nn.BatchNorm2d):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._init_masked_bn_attrs()
+
+    def forward(self, x, mask=None):
+        return self._forward_masked_bn(x, mask)
+
+
+def enable_batch_renorm_(
+    model: nn.Module,
+    name_substrings=None,
+    exact_names=None,
+    predicate=None,
+    rmax: float = 1.5,
+    dmax: float = 0.5,
+    enabled: bool = True,
+) -> int:
+    """Enable/disable Batch Renormalization on matching MaskedBatchNorm layers.
+
+    Use exact_names (e.g. ('bn',)) or predicate to avoid accidental substring matching
+    on shallow ResNet bn1/bn2 layers.
+    """
+    exact_set = set(exact_names) if exact_names is not None else set()
+    count = 0
+    for name, mod in model.named_modules():
+        if not isinstance(mod, (MaskedBatchNorm1d, MaskedBatchNorm2d)):
+            continue
+        matched = False
+        if predicate is not None:
+            matched = bool(predicate(name, mod))
+        elif name_substrings is None and not exact_set:
+            matched = True
+        else:
+            if name in exact_set:
+                matched = True
+            elif name_substrings is not None and any(s in name for s in name_substrings):
+                matched = True
+        if matched:
+            mod.enable_batch_renorm = enabled
+            mod.renorm_rmax = rmax
+            mod.renorm_dmax = dmax
+            count += 1
+    return count
+
+
+def enable_post_pool_sync_bn_(model: nn.Module, exact_names=("bn",), enabled: bool = True) -> int:
+    """Enable exact cross-GPU stat sync on 2D post-ASTP MaskedBatchNorm1d layers."""
+    exact_set = set(exact_names)
+    count = 0
+    for name, mod in model.named_modules():
+        if isinstance(mod, MaskedBatchNorm1d) and name in exact_set:
+            mod.sync_bn = enabled
+            count += 1
+    return count
+
+
+def set_bn_momentum_scale_(model: nn.Module, scale: float = 1.0) -> int:
+    """Scale BN running-stat momentum across MaskedBatchNorm layers (e.g., 1/accum_steps)."""
+    count = 0
+    for mod in model.modules():
+        if isinstance(mod, (MaskedBatchNorm1d, MaskedBatchNorm2d)):
+            mod.momentum_scale = float(scale)
+            count += 1
+    return count
+
+
 class MaskedGroupNorm(nn.GroupNorm):
     """``nn.GroupNorm`` whose statistics ignore the padded frames.
 
@@ -283,16 +476,17 @@ class MaskedGroupNorm(nn.GroupNorm):
         groups = self.num_groups
         # The channel axis is split into (group, per-group), so the mask needs a
         # singleton there: `(B, 1, 1, T)` broadcasts against `(B, G, C/G, T)`.
-        m = as_mask_like(x, mask).to(x.dtype).reshape(b, 1, 1, t)
+        orig_dtype = x.dtype
+        x32 = x.float()
+        m32 = as_mask_like(x32, mask).to(torch.float32).reshape(b, 1, 1, t)
         per_group = c // groups
-        xg = x.reshape(b, groups, per_group, t) * m
-        # Number of real (group, time) cells: valid time positions * channels
-        # per group.
-        count = m.sum(dim=-1, keepdim=True) * per_group
+        xg = x32.reshape(b, groups, per_group, t) * m32
+        count = (m32.sum(dim=-1, keepdim=True) * per_group).clamp_min(1.0)
         mean = xg.sum(dim=(2, 3), keepdim=True) / count
-        var = xg.pow(2).sum(dim=(2, 3), keepdim=True) / count - mean * mean
+        diff = (xg - mean) * m32
+        var = (diff * diff).sum(dim=(2, 3), keepdim=True) / count
         xn = ((xg - mean) / torch.sqrt(var.clamp_min(0.0) + self.eps)).reshape(b, c, t)
-        out = xn * self.weight.reshape(1, c, 1) + self.bias.reshape(1, c, 1)
+        out = (xn * self.weight.float().reshape(1, c, 1) + self.bias.float().reshape(1, c, 1)).to(orig_dtype)
         return out * as_mask_like(x, mask), mask
 
 

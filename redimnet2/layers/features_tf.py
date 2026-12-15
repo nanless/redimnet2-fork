@@ -30,6 +30,7 @@ from scipy.signal import windows
 from redimnet2.layers.masking import (
     MaskSequential,
     ensure_nonempty,
+    frame_mask_from_lengths,
     frame_mask_from_sample_mask,
     mask_mean,
     mask_var,
@@ -253,14 +254,11 @@ class SpectralFeaturesTF(nn.Module):
         # is still valid; see `frame_mask_from_sample_mask`.
         frame_mask = None
         if sample_mask is not None:
-            frame_mask = frame_mask_from_sample_mask(
-                sample_mask, self.length, self.shift, pad=pad)
-            # 极短音频（不足约 20 毫秒）会得到**全 0 的帧掩码**。
-            # 那样 ASTP 会把所有 logits 填成 -inf，softmax 出来全是 NaN；
-            # 训练模式下这个 NaN 会经 BatchNorm 扩散到同一批的**每一条**样本，
-            # 并污染 running 统计量，等于把整个批次、损失、梯度和存档一起毁掉。
-            # 这里保证至少留一帧有效（与 `MaskDownConv2d` 的做法一致），
-            # 让极短音频退化成"只有一帧上下文"，而不是变成 NaN。
+            lengths = (sample_mask > 0.5).sum(dim=-1).reshape(-1).long()
+            t_out = real_part.size(-1)
+            frame_mask = frame_mask_from_lengths(
+                lengths, t_out, self.length, self.shift, pad=pad, dtype=torch.float32
+            )
             frame_mask = ensure_nonempty(frame_mask)
 
         if self.features == 'complex':
@@ -289,10 +287,10 @@ class SpectralFeaturesTF(nn.Module):
                 feat = (feat - feat.mean(dim=(1, 2), keepdims=True)) /\
                         (feat.std(dim=(1, 2), keepdims=True, unbiased=False) + self.eps)
             else:
-                m4 = frame_mask.unsqueeze(1)
-                mean = mask_mean(feat, m4, dim=(2, 3))
-                var = mask_var(feat, m4, dim=(2, 3), mean=mean)
-                feat = (feat - mean) / (torch.sqrt(var.clamp_min(0.0)) + self.eps)
+                m3 = frame_mask.expand_as(feat)
+                mean = mask_mean(feat, m3, dim=(1, 2))
+                var = mask_var(feat, m3, dim=(1, 2), mean=mean)
+                feat = ((feat - mean) / (torch.sqrt(var.clamp_min(0.0)) + self.eps)) * frame_mask
         if self.return_img:
             feat = feat[:,None,:,:]
         feat = feat.to(dtype)
@@ -329,7 +327,7 @@ class NormalizeAudio(nn.Module):
             m = mask.reshape(x.size(0), 1, x.size(-1)).to(x.dtype)
             mean = mask_mean(x, m, dim=2)
             var = mask_var(x, m, dim=2, mean=mean)
-            x = (x - mean) / (torch.sqrt(var.clamp_min(0.0)) + self.eps)
+            x = ((x - mean) / (torch.sqrt(var.clamp_min(0.0)) + self.eps)) * m
         if squeeze:
             x = x.squeeze(1)
         if mask is None:
@@ -558,7 +556,6 @@ class TFSpectrogram(nn.Module):
                 else:
                     x, mask = self.spectrogram(x, mask)
                     x = torch.log(x + self.eps) * mask
-                    x = x - mask_mean(x, mask, dim=-1)
                 if self.training:
                     for _ in range(self.num_apply_spec_aug):
                         x = self.specaug(x)

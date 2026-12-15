@@ -253,6 +253,8 @@ class SymmetricalDWMixer(nn.Module):
         if mask is not None:
             x = rezero(x, mask)
         x = self.reduce_norm(x)
+        if mask is not None:
+            x = rezero(x, mask)
         x = self.time_context_block(x, mask) if mask is not None else self.time_context_block(x)
         if mask is not None:
             x = x[0]
@@ -263,8 +265,12 @@ class SymmetricalDWMixer(nn.Module):
         x = x + self.freq_expand_bias.unsqueeze(-1)
         x = self.channel_expand(x)
         x = self.expand_norm(x)
+        if mask is not None:
+            x = rezero(x, mask)
         out = x + residual
-        return rezero(out, mask) if mask is not None else out
+        if mask is None:
+            return out
+        return rezero(out, mask), mask
 
 
 _V2_BASE_KERNELS = (7, 19, 31, 59)

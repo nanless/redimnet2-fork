@@ -32,7 +32,9 @@ from collections import OrderedDict
 from typing import Iterable, Optional
 
 from redimnet2.layers.masking import (
+    MaskedBatchNorm2d,
     MaskSequential,
+    as_mask_like,
     rezero,
 )
 
@@ -53,9 +55,16 @@ class fwSEBlock(nn.Module):
 
         self.activation = nn.ReLU()  # Assuming ReLU, modify as needed
 
-    def forward(self, inputs):
+    mask_aware = True
+
+    def forward(self, inputs, mask=None):
         # [bs, C, F, T]
-        x = torch.mean(inputs, dim=[1, 3])
+        if mask is None:
+            x = torch.mean(inputs, dim=[1, 3])
+        else:
+            m = as_mask_like(inputs, mask)
+            denom = (inputs.size(1) * m.sum(dim=[1, 3])).clamp_min(1.0)
+            x = (inputs * m).sum(dim=[1, 3]) / denom
         x = self.squeeze(x)
         x = self.activation(x)
         x = self.exitation(x)
@@ -63,9 +72,12 @@ class fwSEBlock(nn.Module):
         # Reshape and apply excitation
         x = x[:,None,:,None]
         x = inputs * x
-        return x
+        if mask is None:
+            return x
+        return rezero(x, mask), mask
 
 class ResBasicBlock(nn.Module):
+    mask_aware = True
     def __init__(self, inc, outc, num_freq, stride=1, se_channels=64, Gdiv=4, use_fwSE=False):
         super().__init__()
         # if inc//Gdiv==0:
@@ -77,7 +89,7 @@ class ResBasicBlock(nn.Module):
         else:
             self.conv1pw = nn.Identity()
             
-        self.bn1 = nn.BatchNorm2d(outc)
+        self.bn1 = MaskedBatchNorm2d(outc)
         self.conv2 = nn.Conv2d(outc, outc, kernel_size=3, padding=1, bias=False, groups=outc//Gdiv if Gdiv is not None else 1)
         
         if Gdiv is not None:
@@ -85,7 +97,7 @@ class ResBasicBlock(nn.Module):
         else:
             self.conv2pw = nn.Identity()
             
-        self.bn2 = nn.BatchNorm2d(outc)
+        self.bn2 = MaskedBatchNorm2d(outc)
         self.relu = nn.ReLU(inplace=True)
         
         if use_fwSE:
@@ -99,7 +111,7 @@ class ResBasicBlock(nn.Module):
             # no mask handling of its own.
             self.downsample = MaskSequential(
                 nn.Conv2d(inc, outc, kernel_size=1, stride=stride, bias=False),
-                nn.BatchNorm2d(outc),
+                MaskedBatchNorm2d(outc),
             )
         else:
             self.downsample = nn.Identity()
@@ -114,14 +126,28 @@ class ResBasicBlock(nn.Module):
 
         out = self.conv1pw(self.conv1(x))
         out = self.relu(out)
-        out = self.bn1(out)
+        if mask is None:
+            out = self.bn1(out)
+        else:
+            out, mask = self.bn1(out, mask)
 
         out = rezero(out, mask)
         out = self.conv2pw(self.conv2(out))
-        out = self.bn2(out)
-        out = self.se(out)
-
-        out += self.downsample(residual)
+        if mask is None:
+            out = self.bn2(out)
+            out = self.se(out)
+            ds = self.downsample(residual)
+        else:
+            out, mask = self.bn2(out, mask)
+            if getattr(self.se, 'mask_aware', False):
+                out, mask = self.se(out, mask)
+            else:
+                out = self.se(out)
+            if getattr(self.downsample, 'mask_aware', False):
+                ds, _ = self.downsample(residual, mask)
+            else:
+                ds = self.downsample(residual)
+        out = out + ds
         out = self.relu(out)
         # print(out.size())
         if mask is None:

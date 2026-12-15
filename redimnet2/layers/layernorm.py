@@ -68,33 +68,34 @@ class LayerNorm(nn.Module): # ⚡
 
 
 class MaskedLayerNorm(LayerNorm):
-    """``LayerNorm`` whose `channels_first` statistics ignore padded frames.
+    """Mask-aware ``LayerNorm`` matching parent channel-only reduction and re-zeroing padded positions.
 
-    In that mode `LayerNorm` reduces over both the channel and the time axes,
-    so on a padded batch the padded frames would otherwise shift the statistics
-    of the real ones.  This is a plain `LayerNorm` subclass, so parameter names
-    and checkpoint keys are unchanged.
+    This is a plain ``LayerNorm`` subclass, so parameter names and checkpoint keys are unchanged.
     """
 
     mask_aware = True
 
     def forward(self, x, mask=None):
-        if mask is None or self.data_format != "channels_first":
-            if mask is None:
-                return super().forward(x)
-            return super().forward(x), mask
-        # x is (B, C, ..., T); reduce over every axis except the batch one.
+        if mask is None:
+            return super().forward(x)
         from redimnet2.layers.masking import as_mask_like
-        m = as_mask_like(x, mask)
-        dims = tuple(range(1, x.ndim))
-        count = m.sum(dim=dims, keepdim=True).clamp_min(1.0)
-        u = (x * m).sum(dim=dims, keepdim=True) / count
-        s = ((x - u) ** 2 * m).sum(dim=dims, keepdim=True) / count
-        x = (x - u) / torch.sqrt(s + self.eps)
-        w = self.weight
-        b = self.bias
-        for _ in range(x.ndim - 2):
+        if self.data_format == "channels_last":
+            out = super().forward(x)
+            if x.ndim >= 3:
+                m = mask.reshape(mask.size(0), *([1] * (x.ndim - 3)), mask.size(-1), 1).to(out.dtype)
+                out = out * m
+            return out, mask
+        # channels_first: x is (B, C, ..., T); reduce ONLY over dim=1 in FP32 matching parent LayerNorm.
+        orig_dtype = x.dtype
+        m = as_mask_like(x, mask).to(orig_dtype)
+        x32 = x.float()
+        u = x32.mean(1, keepdim=True)
+        s = (x32 - u).pow(2).mean(1, keepdim=True)
+        xn = (x32 - u) / torch.sqrt(s + self.eps)
+        w = self.weight.float()
+        b = self.bias.float()
+        for _ in range(x32.ndim - 2):
             w = w.unsqueeze(-1)
             b = b.unsqueeze(-1)
-        x = w * x + b
-        return x * m, mask
+        out = (w * xn + b).to(orig_dtype)
+        return out * m, mask

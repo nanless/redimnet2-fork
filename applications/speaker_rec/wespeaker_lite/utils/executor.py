@@ -197,7 +197,14 @@ def run_epoch(dataloader,
               enable_amp,
               log_batch_interval=100,
               device=torch.device('cuda'),
-              diagnostic_dir=None):
+              diagnostic_dir=None,
+              amp_dtype=torch.float16,
+              grad_clip_norm=None):
+    if amp_dtype == torch.bfloat16 and scaler is not None and scaler.is_enabled():
+        scaler = torch.amp.GradScaler(
+            device.type if device.type in ('cuda', 'cpu') else 'cuda',
+            enabled=False,
+        )
     model.train()
 
     # By default use average pooling
@@ -230,7 +237,7 @@ def run_epoch(dataloader,
         if lengths is not None:
             lengths = lengths.long().to(device)
 
-        with torch.cuda.amp.autocast(enabled=enable_amp):
+        with torch.cuda.amp.autocast(enabled=enable_amp, dtype=amp_dtype):
             target_mask = None
             if mix_aug is not None:
                 num_classes = model.module.projection.out_features
@@ -238,13 +245,21 @@ def run_epoch(dataloader,
                 if lengths is None:
                     wav, target_mask = mix_aug(wav, target_mask)
                 else:
-                    # Mixing two utterances of different true lengths is only
-                    # meaningful on the padded view, so the mixture's real
-                    # length is the longer of the two, not the padded width.
-                    wav, target_mask = mix_aug(wav, target_mask)
-                    perm_len = lengths[torch.randperm(lengths.size(0),
-                                                      device=lengths.device)]
-                    lengths = torch.maximum(lengths, perm_len)
+                    # Mixing two utterances of different true lengths: pass lengths when
+                    # supported (e.g. Cutmix) so RMS and cuts stay inside real audio.
+                    try:
+                        wav, target_mask = mix_aug(wav, target_mask, lengths=lengths)
+                    except TypeError:
+                        wav, target_mask = mix_aug(wav, target_mask)
+                    last_lengths = getattr(mix_aug, 'last_lengths', None)
+                    if last_lengths is not None:
+                        lengths = last_lengths.to(lengths.device)
+                    else:
+                        perm = getattr(mix_aug, 'last_perm', None)
+                        if perm is None:
+                            perm = torch.randperm(lengths.size(0), device=lengths.device)
+                        perm_len = lengths[perm.to(lengths.device)]
+                        lengths = torch.maximum(lengths, perm_len)
                 # targets = None
 
             # The bare-module pre-hook runs after DDP's buffer broadcast.
@@ -283,6 +298,9 @@ def run_epoch(dataloader,
         optimizer.zero_grad()
         # scaler does nothing here if enable_amp=False
         scaler.scale(loss).backward()
+        if grad_clip_norm is not None:
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip_norm)
         scaler.step(optimizer)
         scaler.update()
 

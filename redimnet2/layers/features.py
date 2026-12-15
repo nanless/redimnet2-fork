@@ -26,6 +26,7 @@ import torch.nn.functional as F
 
 from redimnet2.layers.masking import (
     MaskSequential,
+    MaskedBatchNorm1d,
     ensure_nonempty,
     frame_mask_from_sample_mask,
     mask_mean,
@@ -47,11 +48,11 @@ class NormalizeAudio(nn.Module):
             x = (x - x.mean(dim=2, keepdims=True)) /\
                      (x.std(dim=2, keepdims=True, unbiased=False) + self.eps)
             return x
-        # Statistics come from the real samples only.
+        # Statistics come from the real samples only; keep padded tail strictly zero.
         m = mask.reshape(x.size(0), 1, x.size(-1)).to(x.dtype)
         mean = mask_mean(x, m, dim=2)
         var = mask_var(x, m, dim=2, mean=mean)
-        return (x - mean) / (torch.sqrt(var.clamp_min(0.0)) + self.eps), mask
+        return ((x - mean) / (torch.sqrt(var.clamp_min(0.0)) + self.eps)) * m, mask
 
 class PreEmphasis(torch.nn.Module):
     mask_aware = True
@@ -194,7 +195,7 @@ class MelBanks(nn.Module):
                 return (x - mean) / (torch.sqrt(var.clamp_min(0.0)) + 1e-8)
             self.spec_norm = _mvn
         elif spec_norm == 'bn':
-            self.spec_norm = nn.BatchNorm1d(n_mels)
+            self.spec_norm = MaskedBatchNorm1d(n_mels)
         elif spec_norm in ('none', None):
             # 显式不做归一化。用能接受可选掩码的空操作模块，
             # 这样无掩码与有掩码两条路径都能走（详见 `_NoSpecNorm` 的说明：
@@ -232,13 +233,18 @@ class MelBanks(nn.Module):
                 x = self.spec_norm(x)
             else:
                 if not self.mel_is_conv:
-                    # Legacy STFT-based torchaudio front end: framing happens
-                    # inside MelSpectrogram, which cannot carry a mask, so run
-                    # the front end unmasked and derive the frame mask
-                    # separately with the same geometry (center=True
-                    # reflect-pads by n_fft // 2, hence win_length == n_fft and
-                    # pad == n_fft // 2).
-                    x = self.torchfbank(x) + 1e-6
+                    # Legacy STFT-based torchaudio front end: run sample-level
+                    # NormalizeAudio/PreEmphasis masked so padding cannot leak
+                    # into waveform statistics, then run MelSpectrogram.
+                    m_samp = mask.reshape(x.size(0), 1, x.size(-1)).to(x.dtype)
+                    cur_mask = mask
+                    for mod in self.torchfbank[:-1]:
+                        if getattr(mod, "mask_aware", False):
+                            x, cur_mask = mod(x, cur_mask)
+                        else:
+                            x = mod(x)
+                        x = x * (m_samp if x.ndim == 3 else m_samp.squeeze(1))
+                    x = self.torchfbank[-1](x) + 1e-6
                     x = x.log()
                     frame_mask = frame_mask_from_sample_mask(
                         mask, self.win_length, self.hop_length,
@@ -251,7 +257,11 @@ class MelBanks(nn.Module):
                     x, frame_mask = self.torchfbank(x, mask)
                     x = torch.log(x + 1e-6) * frame_mask
                 if self.spec_norm is not None:
-                    x = self.spec_norm(x, frame_mask)
+                    if getattr(self.spec_norm, "mask_aware", False):
+                        x, frame_mask = self.spec_norm(x, frame_mask)
+                        x = x * frame_mask
+                    else:
+                        x = self.spec_norm(x, frame_mask) * frame_mask
             if self.training:
                 for _ in range(self.num_apply_spec_aug):
                     x = self.specaug(x)
