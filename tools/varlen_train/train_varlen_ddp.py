@@ -581,6 +581,7 @@ def main():
     ap.add_argument("--init-bias", type=float, default=None, help="Optional override for SphereFace2 initial bias")
     ap.add_argument("--bias-no-wd", action="store_true")
     ap.add_argument("--slow-bn-momentum", type=float, default=0.5)
+    ap.add_argument("--no-bn-freeze", action="store_true", help="In e4_stage3 ep>=2, use slow BN momentum (0.15) instead of hard BN eval() freeze")
     ap.add_argument("--subcenter-perturb", type=float, default=0.0)
     ap.add_argument("--resume", type=Path, default=None, help="Resume full training state from last_state.pt")
     ap.add_argument("--save-state-every", type=int, default=500, help="Save rolling last_state.pt every N steps")
@@ -759,6 +760,8 @@ def main():
         if args.mode == "e4_stage3":
             if ep == 1:
                 set_bn_momentum_scale_(model.backbone, 0.25)
+            elif args.no_bn_freeze:
+                set_bn_momentum_scale_(model.backbone, 0.15)
             else:
                 for m in model.backbone.modules():
                     if isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d)):
