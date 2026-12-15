@@ -110,6 +110,107 @@ def _apply_codec_agc_sim(wav: np.ndarray, sr: int, rng: random.Random) -> np.nda
     return y
 
 
+def apply_rtc_digital_zero(
+    wav: np.ndarray,
+    sr: int,
+    rng: random.Random,
+    min_frac: float = 0.05,
+    max_frac: float = 0.35,
+) -> np.ndarray:
+    """Simulate RTC/AEC digital-zero frame dropouts by zeroing 5%-35% frame-aligned segments."""
+    n = len(wav)
+    frame_samples = max(1, int(round(0.020 * sr)))  # 20ms RTC packet frame
+    if n < max(int(0.10 * sr), 2 * frame_samples):
+        return wav.astype(np.float32, copy=True)
+
+    frac = rng.uniform(float(min_frac), float(max_frac))
+    target_zero = int(round(n * frac))
+    target_zero = max(frame_samples, min(target_zero, int(math.floor(n * float(max_frac)))))
+    n_segs = rng.randint(1, min(4, max(1, target_zero // frame_samples)))
+
+    # Partition target_zero into n_segs chunk lengths (>= frame_samples each)
+    seg_lens: List[int] = []
+    rem = target_zero
+    for k in range(n_segs):
+        left = n_segs - k - 1
+        max_here = rem - left * frame_samples
+        if left == 0 or max_here <= frame_samples:
+            ln = max(frame_samples, rem)
+        else:
+            ln = rng.randint(frame_samples, max_here)
+        seg_lens.append(ln)
+        rem -= ln
+
+    out = wav.astype(np.float32, copy=True)
+    # Place segments cleanly across non-overlapping slots so actual zero fraction stays in [min_frac, max_frac]
+    occupied = np.zeros(n, dtype=bool)
+    for ln in seg_lens:
+        placed = False
+        for _ in range(16):
+            pos = rng.randint(0, max(0, n - ln))
+            pos = (pos // frame_samples) * frame_samples
+            end = min(n, pos + ln)
+            if not occupied[pos:end].any():
+                occupied[pos:end] = True
+                placed = True
+                break
+        if not placed:
+            # Deterministic fallback: pick first free gap
+            free_idx = np.flatnonzero(~occupied)
+            if len(free_idx) > 0:
+                p0 = int(free_idx[0])
+                occupied[p0 : min(n, p0 + ln)] = True
+
+    out[occupied] = 0.0
+    return out
+
+
+def apply_whisper_low_rms(
+    wav: np.ndarray,
+    sr: int,
+    rng: random.Random,
+    target_dbfs_lo: float = -42.0,
+    target_dbfs_hi: float = -30.0,
+) -> np.ndarray:
+    """Scale active speech RMS to -42..-30 dBFS and add a light room noise floor."""
+    y = wav.astype(np.float32, copy=True)
+    n = len(y)
+    if n == 0:
+        return y
+
+    # Estimate active speech RMS from top 50% energy frames (fallback overall RMS)
+    win = min(n, max(160, int(round(0.025 * sr))))
+    hop = max(80, win // 2)
+    if n >= win:
+        n_frm = (n - win) // hop + 1
+        idx = np.arange(0, n_frm * hop, hop)
+        frames = np.lib.stride_tricks.sliding_window_view(y, win)[idx]
+        f_rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+        thr = float(np.median(f_rms))
+        active_rms = float(np.sqrt(np.mean(f_rms[f_rms >= thr] ** 2) + 1e-12))
+    else:
+        active_rms = float(np.sqrt(np.mean(y * y) + 1e-12))
+
+    if active_rms < 1e-6:
+        return y
+
+    target_db = rng.uniform(float(target_dbfs_lo), float(target_dbfs_hi))
+    target_rms = 10.0 ** (target_db / 20.0)
+    y = y * (target_rms / active_rms)
+
+    # Light room noise floor: 15-25 dB below whisper speech (soft low-pass colored noise)
+    np_rng = np.random.default_rng(rng.randrange(1 << 60))
+    noise = np_rng.standard_normal(n).astype(np.float32)
+    if n >= 32:
+        sos = signal.butter(2, min(2800.0 / (0.5 * sr), 0.95), btype="lowpass", output="sos")
+        noise = signal.sosfilt(sos, noise).astype(np.float32)
+    n_rms = float(np.sqrt(np.mean(noise * noise) + 1e-12))
+    floor_db = target_db - rng.uniform(15.0, 25.0)
+    floor_rms = 10.0 ** (floor_db / 20.0)
+    y = y + noise * (floor_rms / max(n_rms, 1e-8))
+    return np.clip(y, -1.0, 1.0).astype(np.float32)
+
+
 def apply_hann_edge_fade(wav: np.ndarray, tight_left: bool, tight_right: bool, sr: int = 16000, fade_ms: float = 8.0) -> np.ndarray:
     n_fade = min(int(round(fade_ms * sr / 1000.0)), len(wav) // 4)
     if n_fade <= 1:
@@ -153,11 +254,17 @@ class ClassroomAugmentor:
         aug_cache: Optional[Path] = DEFAULT_AUG_CACHE,
         enable_classroom_channel: bool = True,
         stage3_gentle_long: bool = False,
+        enable_v3_augs: bool = False,
+        rtc_zero_prob: float = 0.25,
+        whisper_rms_prob: float = 0.20,
         sr: int = 16000,
     ):
         self.sr = sr
         self.enable_classroom_channel = enable_classroom_channel
         self.stage3_gentle_long = stage3_gentle_long
+        self.enable_v3_augs = enable_v3_augs
+        self.rtc_zero_prob = float(rtc_zero_prob)
+        self.whisper_rms_prob = float(whisper_rms_prob)
         self.musan_noise: List[Path] = []
         self.musan_music: List[Path] = []
         self.musan_speech: List[Path] = []
@@ -290,6 +397,12 @@ class ClassroomAugmentor:
                 y = _apply_biquad_bandlimit(y, self.sr, rng)
             if rng.random() < (0.55 if strong_decouple else 0.22):
                 y = _apply_codec_agc_sim(y, self.sr, rng)
+
+        if self.enable_v3_augs:
+            if rng.random() < self.rtc_zero_prob:
+                y = apply_rtc_digital_zero(y, self.sr, rng)
+            if rng.random() < self.whisper_rms_prob:
+                return apply_whisper_low_rms(y, self.sr, rng)
 
         gain = 10.0 ** (rng.uniform(-6.0, 3.0) / 20.0)
         return np.clip(y * gain, -1.0, 1.0).astype(np.float32)

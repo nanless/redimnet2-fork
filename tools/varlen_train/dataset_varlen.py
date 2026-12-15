@@ -18,12 +18,13 @@ import math
 import random
 from collections import defaultdict
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.ipc as pa_ipc
 import pyarrow.parquet as pq
+from scipy import signal
 import soundfile as sf
 import torch
 from torch.utils.data import Dataset
@@ -54,6 +55,12 @@ MED_LONG_BUCKETS = (4, 5, 6, 7, 8)
 # Relative sampling weights inside each group (emphasize 0.5-2.0s short & 3.0-6.0s long)
 SHORT_BUCKET_WEIGHTS = (0.18, 0.28, 0.30, 0.24)
 LONG_BUCKET_WEIGHTS = (0.24, 0.28, 0.24, 0.14, 0.10)
+
+# Domain stratification defaults:
+# V2 (3 domains): 0=vox2, 1=vb2, 2=cnc2
+DEFAULT_V2_DOMAIN_RATIOS: Tuple[float, ...] = (0.25, 0.55, 0.20)
+# V3 (6 domains): 0=vox2, 1=vb2, 2=cnc2, 3=public_child, 4=public_cn_multi, 5=elementary_c1
+DEFAULT_V3_DOMAIN_RATIOS: Tuple[float, ...] = (0.15, 0.30, 0.12, 0.18, 0.15, 0.10)
 
 
 def _hash_rec_key(class_id: int, rec_key: str) -> np.uint64:
@@ -93,6 +100,8 @@ class LOOCentroidStore:
         return None
 
     def get_loo_centroid(self, class_id: int, rec_key: str) -> Optional[np.ndarray]:
+        if class_id < 0 or class_id >= len(self.spk_cnt):
+            return None
         tot_c = int(self.spk_cnt[class_id])
         if tot_c <= 0:
             return None
@@ -136,13 +145,45 @@ class VarLenArrowIndex:
         self.table = pa_ipc.open_file(self._mmap).read_all()
         self.n_rows = self.table.num_rows
 
+        col_names = set(self.table.column_names)
         self.class_id = self.table["class_id"].to_numpy(zero_copy_only=False)
         self.dataset_id = self.table["dataset_id"].to_numpy(zero_copy_only=False)
+        self.domain_id = (
+            self.table["domain_id"].to_numpy(zero_copy_only=False)
+            if "domain_id" in col_names
+            else self.dataset_id
+        )
         self.tier = self.table["tier"].to_numpy(zero_copy_only=False)
         self.sub_tier = self.table["sub_tier"].to_numpy(zero_copy_only=False)
         self.dur_ms = self.table["dur_ms"].to_numpy(zero_copy_only=False)
         self.rms_db = self.table["rms_db"].to_numpy(zero_copy_only=False)
         self.bucket_mask = self.table["bucket_mask"].to_numpy(zero_copy_only=False)
+        self.num_channels = (
+            self.table["num_channels"].to_numpy(zero_copy_only=False)
+            if "num_channels" in col_names
+            else None
+        )
+        self.sample_rate = (
+            self.table["sample_rate"].to_numpy(zero_copy_only=False)
+            if "sample_rate" in col_names
+            else None
+        )
+        self.active_start_ms = (
+            self.table["active_start_ms"].to_numpy(zero_copy_only=False)
+            if "active_start_ms" in col_names
+            else None
+        )
+        self.active_end_ms = (
+            self.table["active_end_ms"].to_numpy(zero_copy_only=False)
+            if "active_end_ms" in col_names
+            else None
+        )
+        self.needs_vad_trim = (
+            self.table["needs_vad_trim"].to_numpy(zero_copy_only=False)
+            if "needs_vad_trim" in col_names
+            else None
+        )
+        self.has_v3_domains = bool(self.n_rows > 0 and int(self.domain_id.max()) >= 3)
 
         # Build valid row indices per dataset (0=vox2, 1=vb2, 2=cnc2)
         excl = excluded_classes or set()
@@ -156,29 +197,54 @@ class VarLenArrowIndex:
             valid &= ~np.isin(self.class_id, excl_arr)
         self.valid_mask = valid
 
+    def _normalize_domain_ratios(
+        self,
+        target_ratios: Optional[Union[Sequence[float], Dict[int, float]]],
+    ) -> List[Tuple[int, float]]:
+        if target_ratios is None:
+            raw_items = list(
+                enumerate(DEFAULT_V3_DOMAIN_RATIOS if self.has_v3_domains else DEFAULT_V2_DOMAIN_RATIOS)
+            )
+        elif isinstance(target_ratios, dict):
+            raw_items = [(int(k), float(v)) for k, v in sorted(target_ratios.items())]
+        else:
+            raw_items = [(int(i), float(v)) for i, v in enumerate(target_ratios)]
+
+        active: List[Tuple[int, float]] = []
+        for dom_id, weight in raw_items:
+            if weight <= 0.0:
+                continue
+            if bool((self.valid_mask & (self.domain_id == dom_id)).any()):
+                active.append((dom_id, weight))
+        total_w = sum(w for _, w in active)
+        if total_w <= 0.0:
+            return []
+        return [(dom_id, w / total_w) for dom_id, w in active]
+
     def build_reweighted_pool(
         self,
         epoch_seed: int,
-        target_ratios: Tuple[float, float, float] = (0.25, 0.55, 0.20),  # (vox2, vb2, cnc2)
+        target_ratios: Optional[Union[Sequence[float], Dict[int, float]]] = None,
         max_utts_per_spk: int = 350,
         spk_temp_alpha: float = 0.65,
         total_samples_per_epoch: int = 2_000_000,
         bucket_id: Optional[int] = None,
     ) -> np.ndarray:
-        """Sample row indices honoring corpus 25/55/20 ratios, speaker cap, and temperature smoothing.
+        """Sample row indices honoring domain ratios (v2 0..2 or v3 0..5), speaker cap, and temperature smoothing.
 
-        When ``bucket_id`` is provided, restricts each corpus to rows eligible for that
-        bucket (falling back to all valid rows of that corpus only if empty) so short and
-        long buckets preserve consistent corpus ratios.
+        When ``bucket_id`` is provided, restricts each domain to rows eligible for that
+        bucket (falling back to all valid rows of that domain only if empty) so short and
+        long buckets preserve consistent domain ratios.
         """
         rng = np.random.default_rng(epoch_seed)
         selected_parts = []
         b_flag = (1 << int(bucket_id)) if bucket_id is not None else None
-        for ds_id, ratio in enumerate(target_ratios):
+        norm_ratios = self._normalize_domain_ratios(target_ratios)
+        for dom_id, ratio in norm_ratios:
             n_target = int(round(total_samples_per_epoch * ratio))
             if n_target <= 0:
                 continue
-            ds_mask = self.valid_mask & (self.dataset_id == ds_id)
+            ds_mask = self.valid_mask & (self.domain_id == dom_id)
             if b_flag is not None:
                 ds_rows = np.nonzero(ds_mask & ((self.bucket_mask & b_flag) != 0))[0]
                 if len(ds_rows) == 0:
@@ -209,7 +275,7 @@ class VarLenArrowIndex:
     def build_stratified_bucket_pools(
         self,
         epoch_seed: int,
-        target_ratios: Tuple[float, float, float] = (0.25, 0.55, 0.20),
+        target_ratios: Optional[Union[Sequence[float], Dict[int, float]]] = None,
         max_utts_per_spk: int = 350,
         spk_temp_alpha: float = 0.65,
         samples_per_bucket: int = 400_000,
@@ -447,8 +513,23 @@ class VarLenAudioDataset(Dataset):
             try:
                 w, sr = sf.read(path, dtype="float32", always_2d=False)
                 if w.ndim > 1:
-                    w = w.mean(axis=-1)
-                if sr == self.sr and len(w) >= int(0.25 * self.sr) and np.isfinite(w).all():
+                    # Pick a random single microphone channel (e.g. 3dspeaker 8ch ARRAY)
+                    ch = rng.randrange(w.shape[1])
+                    w = w[:, ch]
+                w = np.asarray(w, dtype=np.float32)
+                if sr != self.sr:
+                    if sr <= 0:
+                        raise ValueError(f"Invalid sample rate {sr}")
+                    g = math.gcd(int(sr), int(self.sr))
+                    w = signal.resample_poly(w, self.sr // g, int(sr) // g).astype(np.float32, copy=False)
+                if self.index.needs_vad_trim is not None and bool(self.index.needs_vad_trim[cur_row]):
+                    a_s_ms = int(self.index.active_start_ms[cur_row])
+                    a_e_ms = int(self.index.active_end_ms[cur_row])
+                    s_i = max(0, min(len(w), int(round(a_s_ms * self.sr / 1000.0))))
+                    e_i = max(s_i, min(len(w), int(round(a_e_ms * self.sr / 1000.0))))
+                    if (e_i - s_i) >= int(0.25 * self.sr):
+                        w = w[s_i:e_i]
+                if len(w) >= int(0.25 * self.sr) and np.isfinite(w).all():
                     wav = np.ascontiguousarray(w, dtype=np.float32)
                     decode_ok = True
                     break

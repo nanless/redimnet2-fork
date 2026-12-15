@@ -264,7 +264,10 @@ class MelBanks(nn.Module):
                         x = self.spec_norm(x, frame_mask) * frame_mask
             if self.training:
                 for _ in range(self.num_apply_spec_aug):
-                    x = self.specaug(x)
+                    if getattr(self.specaug, "mask_aware", False):
+                        x = self.specaug(x, None if base_mask is None else frame_mask)
+                    else:
+                        x = self.specaug(x)
         x = x.to(xdtype)
         if base_mask is None:
             return x

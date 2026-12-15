@@ -392,6 +392,68 @@ class FbankAug(nn.Module):
         x = self.mask_along_axis(x, dim=1)
         return x
 
+class MaskedSpecAug(nn.Module):
+    """Length-adaptive, mask-aware SpecAugment (zero parameters, zero eval/ONNX impact).
+
+    Only augments utterances whose valid frame count T_valid >= min_valid_frames (default
+    100 frames = 1.0s at 10ms hop), and strictly confines both time and frequency masks
+    inside [0, T_valid) so padded tail frames remain identically zero.
+    """
+    mask_aware = True
+
+    def __init__(
+        self,
+        freq_mask_width=(0, 8),
+        time_mask_width=(0, 10),
+        num_freq_masks: int = 1,
+        num_time_masks: int = 1,
+        min_valid_frames: int = 100,
+        max_time_mask_ratio: float = 0.15,
+        freq_start_bin: int = 0,
+    ):
+        super().__init__()
+        self.freq_mask_width = tuple(freq_mask_width)
+        self.time_mask_width = tuple(time_mask_width)
+        self.num_freq_masks = int(num_freq_masks)
+        self.num_time_masks = int(num_time_masks)
+        self.min_valid_frames = int(min_valid_frames)
+        self.max_time_mask_ratio = float(max_time_mask_ratio)
+        self.freq_start_bin = int(freq_start_bin)
+
+    def forward(self, x: torch.Tensor, mask=None) -> torch.Tensor:
+        if not self.training:
+            return x
+        bsz, n_freq, n_time = x.shape
+        out = x.clone()
+        f_lo, f_hi = int(self.freq_mask_width[0]), int(self.freq_mask_width[1])
+        t_lo, t_hi = int(self.time_mask_width[0]), int(self.time_mask_width[1])
+        dev = x.device
+        for b in range(bsz):
+            if mask is not None:
+                t_valid = int((mask[b, 0] > 0.5).sum().item())
+            else:
+                t_valid = n_time
+            if t_valid < self.min_valid_frames:
+                continue
+            max_tw = min(t_hi, max(1, int(math.floor(t_valid * self.max_time_mask_ratio))))
+            if max_tw > t_lo and self.num_time_masks > 0:
+                for _ in range(self.num_time_masks):
+                    t_len = int(torch.randint(t_lo, max_tw + 1, (1,), device=dev).item())
+                    if t_len > 0 and t_len < t_valid:
+                        t_pos = int(torch.randint(0, t_valid - t_len + 1, (1,), device=dev).item())
+                        out[b, :, t_pos : t_pos + t_len] = 0.0
+            max_fw = min(f_hi, max(0, n_freq - self.freq_start_bin))
+            if max_fw > f_lo and self.num_freq_masks > 0:
+                for _ in range(self.num_freq_masks):
+                    f_len = int(torch.randint(f_lo, max_fw + 1, (1,), device=dev).item())
+                    if f_len > 0 and (self.freq_start_bin + f_len) <= n_freq:
+                        f_pos = int(torch.randint(self.freq_start_bin, n_freq - f_len + 1, (1,), device=dev).item())
+                        out[b, f_pos : f_pos + f_len, :t_valid] = 0.0
+        if mask is not None:
+            out = out * mask.to(out.dtype)
+        return out
+
+
 class TFMelBanks(nn.Module):
     def __init__(self, 
         sample_rate=16000, 
@@ -466,7 +528,10 @@ class TFMelBanks(nn.Module):
                     # reproduces the reference arithmetic exactly.
                     x = (x - mask_mean(x, mask, dim=-1)) * mask
                 if self.training:
-                    x = self.specaug(x)
+                    if getattr(self.specaug, "mask_aware", False):
+                        x = self.specaug(x, mask)
+                    else:
+                        x = self.specaug(x)
         x = x.to(xdtype)
         if base_mask is None:
             return x
@@ -558,7 +623,10 @@ class TFSpectrogram(nn.Module):
                     x = torch.log(x + self.eps) * mask
                 if self.training:
                     for _ in range(self.num_apply_spec_aug):
-                        x = self.specaug(x)
+                        if getattr(self.specaug, "mask_aware", False):
+                            x = self.specaug(x, mask)
+                        else:
+                            x = self.specaug(x)
                 # `pool_freqs` pools the frequency axis only, so the frame mask
                 # survives it unchanged.
                 x = self.pool_freq(x.unsqueeze(1))

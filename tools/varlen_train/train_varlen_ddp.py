@@ -38,6 +38,7 @@ if str(_REPO) not in sys.path:
     sys.path.insert(0, str(_REPO))
 
 from redimnet2.redimnet2 import ReDimNet2Wrap
+from redimnet2.layers.features_tf import MaskedSpecAug
 from redimnet2.layers.masking import (
     enable_batch_renorm_,
     enable_post_pool_sync_bn_,
@@ -45,6 +46,7 @@ from redimnet2.layers.masking import (
 )
 from tools.varlen_data.subcenter_warmstart import (
     ChunkedAsymmetricSubCenterSphereFace2,
+    build_expanded_subcenter_weights,
     build_subcenter_weights_from_ptn115,
     dual_anchor_and_relational_distill_loss,
 )
@@ -65,6 +67,26 @@ DEFAULT_INDEX_DIR = Path("/root/group-shared/voiceprint/artifacts/redimnet2/varl
 DEFAULT_PTN_CKPT = DEFAULT_INDEX_DIR / "checkpoints" / "ptn_115.pt"
 DEFAULT_PTN_CFG = DEFAULT_INDEX_DIR / "checkpoints" / "ptn_config.yaml"
 DEFAULT_LM1_CKPT = DEFAULT_INDEX_DIR / "checkpoints" / "lm_1.pt"
+
+
+def enable_masked_spec_aug_(
+    backbone: nn.Module,
+    min_valid_frames: int = 100,
+    freq_mask_width: Tuple[int, int] = (0, 8),
+    time_mask_width: Tuple[int, int] = (0, 10),
+    max_time_mask_ratio: float = 0.15,
+) -> bool:
+    """Install length-adaptive MaskedSpecAug onto backbone.spec (training-only, zero ONNX/state_dict change)."""
+    spec = getattr(backbone, "spec", None)
+    if spec is None or not hasattr(spec, "specaug"):
+        return False
+    spec.specaug = MaskedSpecAug(
+        freq_mask_width=freq_mask_width,
+        time_mask_width=time_mask_width,
+        min_valid_frames=min_valid_frames,
+        max_time_mask_ratio=max_time_mask_ratio,
+    )
+    return True
 
 
 def _varlen_batch_renorm_predicate(name: str, _mod: nn.Module) -> bool:
@@ -305,6 +327,7 @@ def build_epoch_microbatches(
     fixed5s_batch: int = 48,
     bucket_scale: float = 1.0,
     total_pool_size: Optional[int] = None,
+    domain_ratios: Optional[Tuple[float, ...]] = None,
 ) -> List[List[Tuple[int, float, float, float, int]]]:
     """Build rank-synchronized micro-batch specs for one epoch.
 
@@ -321,7 +344,7 @@ def build_epoch_microbatches(
     if mode == "e1_fixed5s":
         pool = index.build_reweighted_pool(
             epoch_seed=10007 + epoch * 97,
-            target_ratios=(0.25, 0.55, 0.20),
+            target_ratios=domain_ratios,
             max_utts_per_spk=350,
             spk_temp_alpha=spk_alpha,
             total_samples_per_epoch=total_pool_size,
@@ -341,7 +364,7 @@ def build_epoch_microbatches(
     per_bucket_samples = max(64_000, total_pool_size // 9)
     bucket_pools = index.build_stratified_bucket_pools(
         epoch_seed=10007 + epoch * 97,
-        target_ratios=(0.25, 0.55, 0.20),
+        target_ratios=domain_ratios,
         max_utts_per_spk=350,
         spk_temp_alpha=spk_alpha,
         samples_per_bucket=per_bucket_samples,
@@ -416,6 +439,8 @@ def init_model_from_ptn115(
     lanbuda: float = 0.7,
     slow_bn_momentum: float = 0.5,
     subcenter_perturb: float = 0.0,
+    newclass_centroids_path: Optional[Path] = None,
+    enable_spec_aug: bool = False,
 ) -> Tuple[CombinedModel, int]:
     with open(ptn_cfg_path, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
@@ -471,7 +496,21 @@ def init_model_from_ptn115(
         else:
             w_ptn = ptn_sd["projection.weight"].float()
             n_ptn_spks = w_ptn.size(0) // 3
-            if use_subcenter:
+            has_new_classes = any(int(i) < 0 for i in class_to_ptn)
+            if has_new_classes or newclass_centroids_path is not None:
+                eff_perturb = float(subcenter_perturb) if subcenter_perturb > 0.0 else 0.02
+                w_init = build_expanded_subcenter_weights(
+                    base_proj_weight=w_ptn,
+                    num_ptn_speakers=n_ptn_spks,
+                    class_to_ptn115_idx=class_to_ptn,
+                    newclass_centroids=newclass_centroids_path,
+                    sub_k=sub_k,
+                    perturb_std=eff_perturb,
+                    seed=20261215,
+                    normalize=True,
+                    base_layout="ptn115_blocked",
+                )
+            elif use_subcenter:
                 w_init = build_subcenter_weights_from_ptn115(w_ptn, n_ptn_spks, class_to_ptn)
                 if subcenter_perturb > 0.0:
                     gen = torch.Generator(device=w_init.device).manual_seed(20261215)
@@ -505,6 +544,9 @@ def init_model_from_ptn115(
         assert n_sb == 1, f"Expected exact 1 post-ASTP SyncBN layer on B6, got {n_sb}"
         set_bn_momentum_scale_(backbone, float(slow_bn_momentum))
 
+    if enable_spec_aug:
+        enable_masked_spec_aug_(backbone, min_valid_frames=100)
+
     return CombinedModel(backbone, head), num_classes
 
 
@@ -537,6 +579,10 @@ def main():
     ap.add_argument("--resume", type=Path, default=None, help="Resume full training state from last_state.pt")
     ap.add_argument("--save-state-every", type=int, default=500, help="Save rolling last_state.pt every N steps")
     ap.add_argument("--no-aug", action="store_true")
+    ap.add_argument("--enable-v3-augs", action="store_true", help="Enable V3 rtc_digital_zero & whisper_low_rms augs")
+    ap.add_argument("--enable-spec-aug", action="store_true", help="Enable length-adaptive MaskedSpecAug (T_valid >= 1.0s)")
+    ap.add_argument("--newclass-centroids", type=Path, default=None, help="Path to newclass_centroids.pt for V3 head init")
+    ap.add_argument("--domain-ratios", type=str, default=None, help="Comma-separated domain ratios (e.g. 0.15,0.30,0.12,0.18,0.15,0.10)")
     ap.add_argument("--allow-no-loo", action="store_true", help="Only for synthetic CPU tests without LOO store")
     args = ap.parse_args()
 
@@ -572,6 +618,7 @@ def main():
     aug = None if args.no_aug else ClassroomAugmentor(
         enable_classroom_channel=(args.mode != "e1_fixed5s"),
         stage3_gentle_long=(args.mode == "e4_stage3"),
+        enable_v3_augs=args.enable_v3_augs,
     )
     ds_mode = "fixed5s" if args.mode == "e1_fixed5s" else ("varlen_distill" if need_distill else "varlen")
     audio_ds = VarLenAudioDataset(index=index, mode=ds_mode, augmentor=aug, loo_store=loo_store)
@@ -586,6 +633,8 @@ def main():
         lanbuda=args.lanbuda,
         slow_bn_momentum=args.slow_bn_momentum,
         subcenter_perturb=args.subcenter_perturb,
+        newclass_centroids_path=args.newclass_centroids,
+        enable_spec_aug=args.enable_spec_aug,
     )
     model = model.to(device)
 
@@ -608,6 +657,8 @@ def main():
         lm1_teacher = load_frozen_backbone(args.ptn_cfg, args.lm1_ckpt, device)
     elif args.mode == "e4_stage3":
         ema_backbone = copy.deepcopy(model.backbone).eval()
+        if hasattr(getattr(ema_backbone, "spec", None), "specaug"):
+            ema_backbone.spec.specaug = nn.Identity()
         for p in ema_backbone.parameters():
             p.requires_grad_(False)
 
@@ -658,6 +709,11 @@ def main():
 
     for ep in range(start_epoch, args.epochs + 1):
         t_ep = time.time()
+        parsed_dom_ratios = (
+            tuple(float(x.strip()) for x in args.domain_ratios.split(",") if x.strip())
+            if args.domain_ratios
+            else None
+        )
         mbs = build_epoch_microbatches(
             index=index,
             mode=args.mode,
@@ -667,6 +723,7 @@ def main():
             world_size=world_size,
             fixed5s_batch=args.fixed5s_batch,
             bucket_scale=args.bucket_scale,
+            domain_ratios=parsed_dom_ratios,
         )
         n_micro = 2 if is_paired else 1
         skip_steps = resume_step_in_epoch if ep == start_epoch else 0

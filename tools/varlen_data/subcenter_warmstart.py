@@ -1,31 +1,262 @@
 #!/usr/bin/env python3
-"""Zero-shock PTN-115 -> Sub-Center (K=3) warm-start + Chunked Asymmetric SphereFace2
-+ Dual-Anchor & In-Batch Relational Cosine Distillation helpers.
+"""Zero-shock PTN-115 / E1_r2 -> Sub-Center (K=3) warm-start (V2 & V3 expanded heads)
++ Chunked Asymmetric SphereFace2 + Dual-Anchor & In-Batch Relational Cosine Distillation.
 
 All modules are 100% inference-free (dropped after training; zero ONNX/TRT change).
 """
 
 from __future__ import annotations
 
+import argparse
+import json
 import math
-from typing import Optional, Sequence, Tuple
+from pathlib import Path
+from typing import Any, Dict, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 
+def _make_orthogonal_subcenters(
+    base_unit: torch.Tensor,
+    sub_k: int,
+    perturb_std: float,
+    generator: torch.Generator,
+) -> torch.Tensor:
+    """Expand unit-norm centroids [N, D] into [N, sub_k, D] unit-norm subcenters.
+
+    k=0 is the exact unit-norm centroid; k=1..sub_k-1 are perturbed along mutually
+    orthogonal directions perpendicular to k=0 with magnitude ``perturb_std`` and
+    re-normalized, guaranteeing finite unit norm and strict non-degenerate separation.
+    """
+    n, d = base_unit.shape
+    c0 = F.normalize(base_unit.float(), dim=-1)
+    out = [c0]
+    basis = [c0]
+    p = float(perturb_std)
+    for _ in range(1, sub_k):
+        if p <= 0.0:
+            out.append(c0.clone())
+            continue
+        eps = torch.randn((n, d), generator=generator, device=c0.device, dtype=torch.float32)
+        for b in basis:
+            eps = eps - (eps * b).sum(dim=-1, keepdim=True) * b
+        eps_norm = eps.norm(dim=-1, keepdim=True)
+        # Fallback if a degenerate draw collapsed onto span(basis)
+        bad = eps_norm.squeeze(-1) < 1e-6
+        if bad.any():
+            alt = torch.randn((int(bad.sum().item()), d), generator=generator, device=c0.device, dtype=torch.float32)
+            for b in basis:
+                b_sub = b[bad]
+                alt = alt - (alt * b_sub).sum(dim=-1, keepdim=True) * b_sub
+            eps[bad] = alt
+        eps = F.normalize(eps, dim=-1)
+        basis.append(eps)
+        wk = F.normalize(c0 + p * eps, dim=-1)
+        out.append(wk)
+    return torch.stack(out, dim=1)  # (N, sub_k, D)
+
+
+def _perturb_existing_subcenters(
+    subcenters: torch.Tensor,
+    perturb_std: float,
+    generator: torch.Generator,
+) -> torch.Tensor:
+    """Unit-normalize [N, K, D] subcenters and apply orthogonal perturbation on k>=1."""
+    w = F.normalize(subcenters.float(), dim=-1)
+    n, k, d = w.shape
+    p = float(perturb_std)
+    if p <= 0.0 or k <= 1:
+        return w
+    out = [w[:, 0, :]]
+    basis = [w[:, 0, :]]
+    for j in range(1, k):
+        wj = w[:, j, :]
+        eps = torch.randn((n, d), generator=generator, device=w.device, dtype=torch.float32)
+        for b in basis:
+            eps = eps - (eps * b).sum(dim=-1, keepdim=True) * b
+        eps = F.normalize(eps, dim=-1)
+        basis.append(eps)
+        out.append(F.normalize(wj + p * eps, dim=-1))
+    return torch.stack(out, dim=1)
+
+
+def load_newclass_centroids(
+    src: Union[Path, str, torch.Tensor, Dict[str, Any]],
+) -> Tuple[torch.Tensor, Dict[str, Any]]:
+    """Load new-class centroids [N_new, D] from a .pt file, dict payload, or raw Tensor."""
+    if isinstance(src, torch.Tensor):
+        return src.float(), {}
+    if isinstance(src, (str, Path)):
+        obj = torch.load(str(src), map_location="cpu", weights_only=False)
+    else:
+        obj = src
+    if isinstance(obj, torch.Tensor):
+        return obj.float(), {}
+    if isinstance(obj, dict) and "centroids" in obj:
+        meta = {k: v for k, v in obj.items() if k != "centroids"}
+        return obj["centroids"].float(), meta
+    raise ValueError(f"Unsupported newclass_centroids object type: {type(obj)}")
+
+
+def build_expanded_subcenter_weights(
+    base_proj_weight: torch.Tensor,
+    num_ptn_speakers: int,
+    class_to_ptn115_idx: Sequence[int],
+    newclass_centroids: Optional[Union[Path, str, torch.Tensor, Dict[str, Any]]] = None,
+    sub_k: int = 3,
+    perturb_std: float = 0.02,
+    seed: int = 20261215,
+    normalize: bool = True,
+    base_layout: str = "auto",
+    base_override_weight: Optional[torch.Tensor] = None,
+    base_override_ptn_indices: Optional[Sequence[int]] = None,
+) -> torch.Tensor:
+    """Zero-shock build of expanded [N_total * sub_k, D] Sub-Center weights for V3.
+
+    Existing slots (class_to_ptn115_idx[c] >= 0) are initialized from PTN-115 / E1_r2;
+    new slots (class_to_ptn115_idx[c] < 0, e.g. cls_id >= 119274) are initialized from
+    real extracted L2-normalized centroids + k=0 +/- perturb_std orthogonal perturbation.
+    """
+    assert base_proj_weight.ndim == 2, f"Expected 2D base_proj_weight, got {tuple(base_proj_weight.shape)}"
+    dim = int(base_proj_weight.size(1))
+    device = base_proj_weight.device
+    num_total = len(class_to_ptn115_idx)
+
+    idx_t = torch.as_tensor(class_to_ptn115_idx, dtype=torch.long, device=device)
+    base_mask = idx_t >= 0
+    new_mask = ~base_mask
+    n_base_slots = int(base_mask.sum().item())
+    n_new_slots = int(new_mask.sum().item())
+
+    # Infer base weight layout
+    layout = base_layout
+    if layout == "auto":
+        if base_proj_weight.size(0) == 3 * num_ptn_speakers:
+            layout = "ptn115_blocked"
+        elif base_proj_weight.size(0) == num_ptn_speakers:
+            layout = "single_center"
+        elif base_proj_weight.size(0) == sub_k * num_ptn_speakers:
+            layout = "subcenter_interleaved"
+        else:
+            raise ValueError(
+                f"Cannot infer base_layout for weight shape {tuple(base_proj_weight.shape)} "
+                f"with num_ptn_speakers={num_ptn_speakers}, sub_k={sub_k}"
+            )
+
+    gen = torch.Generator(device=device).manual_seed(int(seed))
+    full_w = torch.empty((num_total, sub_k, dim), dtype=torch.float32, device=device)
+
+    if n_base_slots > 0:
+        base_ptn_idx = idx_t[base_mask]
+        if layout == "ptn115_blocked":
+            assert base_proj_weight.size(0) == 3 * num_ptn_speakers
+            blocked = base_proj_weight.float().view(3, num_ptn_speakers, dim)
+            if sub_k == 3:
+                sel = blocked[:, base_ptn_idx, :].transpose(0, 1).contiguous()  # (N_base, 3, D)
+                if normalize or perturb_std > 0.0:
+                    sel = _perturb_existing_subcenters(sel, perturb_std=perturb_std, generator=gen)
+            elif sub_k == 1:
+                sel = blocked[0, base_ptn_idx, :].unsqueeze(1)
+                if normalize:
+                    sel = F.normalize(sel, dim=-1)
+            else:
+                sel = _make_orthogonal_subcenters(blocked[0, base_ptn_idx, :], sub_k, perturb_std, gen)
+        elif layout == "single_center":
+            assert base_proj_weight.size(0) == num_ptn_speakers
+            sel_c0 = base_proj_weight.float()[base_ptn_idx]
+            sel = _make_orthogonal_subcenters(sel_c0, sub_k, perturb_std, gen)
+        elif layout == "subcenter_interleaved":
+            assert base_proj_weight.size(0) == sub_k * num_ptn_speakers
+            inter = base_proj_weight.float().view(num_ptn_speakers, sub_k, dim)
+            sel = inter[base_ptn_idx]
+            if normalize or perturb_std > 0.0:
+                sel = _perturb_existing_subcenters(sel, perturb_std=perturb_std, generator=gen)
+        else:
+            raise ValueError(f"Unknown base_layout: {layout!r}")
+
+        full_w[base_mask] = sel
+
+        # Optional override from a trained v2 head (e.g., E1_r2 [117577, 192] mapped into 0..119273)
+        if base_override_weight is not None:
+            ov = base_override_weight.float().to(device)
+            if base_override_ptn_indices is None:
+                assert ov.size(0) == n_base_slots or ov.size(0) == n_base_slots * sub_k
+                ov_slots = torch.nonzero(base_mask, as_tuple=False).squeeze(1)
+            else:
+                ptn_to_out = {int(p): int(pos) for pos, p in enumerate(class_to_ptn115_idx) if int(p) >= 0}
+                ov_slots_list = [ptn_to_out[int(p)] for p in base_override_ptn_indices if int(p) in ptn_to_out]
+                ov_keep = [i for i, p in enumerate(base_override_ptn_indices) if int(p) in ptn_to_out]
+                ov_slots = torch.tensor(ov_slots_list, dtype=torch.long, device=device)
+                if ov.size(0) == len(base_override_ptn_indices):
+                    ov = ov[torch.tensor(ov_keep, dtype=torch.long, device=device)]
+                elif ov.size(0) == len(base_override_ptn_indices) * sub_k:
+                    ov = ov.view(len(base_override_ptn_indices), sub_k, dim)[
+                        torch.tensor(ov_keep, dtype=torch.long, device=device)
+                    ]
+            if ov.ndim == 2 and ov.size(0) == len(ov_slots):
+                ov_sub = _make_orthogonal_subcenters(ov, sub_k, perturb_std, gen)
+            elif ov.ndim == 3 and ov.size(0) == len(ov_slots) and ov.size(1) == sub_k:
+                ov_sub = _perturb_existing_subcenters(ov, perturb_std, gen)
+            elif ov.ndim == 2 and ov.size(0) == len(ov_slots) * sub_k:
+                ov_sub = _perturb_existing_subcenters(ov.view(len(ov_slots), sub_k, dim), perturb_std, gen)
+            else:
+                raise ValueError(f"Incompatible base_override_weight shape {tuple(ov.shape)} for {len(ov_slots)} slots")
+            full_w[ov_slots] = ov_sub
+
+    if n_new_slots > 0:
+        if newclass_centroids is None:
+            raise ValueError(
+                f"Found {n_new_slots} new classes (class_to_ptn115_idx < 0), "
+                f"but newclass_centroids was not provided!"
+            )
+        c_new, _ = load_newclass_centroids(newclass_centroids)
+        c_new = c_new.to(device=device, dtype=torch.float32)
+        assert c_new.ndim == 2 and c_new.shape == (n_new_slots, dim), (
+            f"Expected newclass_centroids shape {(n_new_slots, dim)}, got {tuple(c_new.shape)}"
+        )
+        assert torch.isfinite(c_new).all(), "newclass_centroids contains non-finite values"
+        norms = c_new.norm(dim=-1)
+        assert bool((norms > 1e-6).all()), f"newclass_centroids has zero-norm rows (min={norms.min().item()})"
+        new_sub = _make_orthogonal_subcenters(c_new, sub_k=sub_k, perturb_std=perturb_std, generator=gen)
+        full_w[new_mask] = new_sub
+
+    out = full_w.contiguous().view(num_total * sub_k, dim)
+    assert torch.isfinite(out).all(), "Expanded subcenter weights contain non-finite values"
+    return out
+
+
 def build_subcenter_weights_from_ptn115(
     ptn_proj_weight: torch.Tensor,
     num_ptn_speakers: int,
     class_to_ptn115_idx: Sequence[int],
+    newclass_centroids: Optional[Union[Path, str, torch.Tensor, Dict[str, Any]]] = None,
+    perturb_std: float = 0.02,
+    seed: int = 20261215,
 ) -> torch.Tensor:
     """Convert PTN-115 blocked [3 * N_ptn, D] speed-perturb weights into
     interleaved [C * 3, D] Sub-Center (K=3) weights aligned to class_to_ptn115_idx.
 
     PTN-115 layout: [0..N) = 1.0x, [N..2N) = 0.9x, [2N..3N) = 1.1x.
     Sub-Center layout: class c owns rows [3c, 3c+1, 3c+2].
+
+    When newclass_centroids is provided (or class_to_ptn115_idx contains -1 entries),
+    delegates to build_expanded_subcenter_weights for zero-shock V3 expansion.
     """
+    has_new = any(int(i) < 0 for i in class_to_ptn115_idx)
+    if newclass_centroids is not None or has_new:
+        return build_expanded_subcenter_weights(
+            base_proj_weight=ptn_proj_weight,
+            num_ptn_speakers=num_ptn_speakers,
+            class_to_ptn115_idx=class_to_ptn115_idx,
+            newclass_centroids=newclass_centroids,
+            sub_k=3,
+            perturb_std=perturb_std,
+            seed=seed,
+            normalize=True,
+            base_layout="ptn115_blocked",
+        )
     assert ptn_proj_weight.ndim == 2
     assert ptn_proj_weight.size(0) == 3 * num_ptn_speakers, (
         f"Expected {3 * num_ptn_speakers} rows, got {ptn_proj_weight.size(0)}"
@@ -197,3 +428,97 @@ def dual_anchor_and_relational_distill_loss(
         rel_scale = float(taper_act.sum().item()) / b_total
         return kd_scale * (cos_loss + rel_weight * rel_scale * rel_kl)
     return kd_scale * cos_loss
+
+
+def main() -> None:
+    """Standalone CLI to materialize an expanded zero-shock Sub-Center head tensor."""
+    ap = argparse.ArgumentParser(description="Build zero-shock Sub-Center (K=3) warm-start projection weights")
+    ap.add_argument("--ptn-ckpt", type=Path, required=True, help="PTN-115 checkpoint containing projection.weight")
+    ap.add_argument("--spk2idx", type=Path, required=True, help="V2 or V3 spk2idx.json")
+    ap.add_argument(
+        "--newclass-centroids",
+        type=Path,
+        default=None,
+        help="Optional newclass_centroids.pt from extract_v3_newclass_centroids.py",
+    )
+    ap.add_argument(
+        "--base-head-ckpt",
+        type=Path,
+        default=None,
+        help="Optional trained base head checkpoint (e.g. E1_r2/model_ep2.pt) to override PTN-115 active base slots",
+    )
+    ap.add_argument(
+        "--base-head-spk2idx",
+        type=Path,
+        default=None,
+        help="Optional spk2idx.json corresponding to --base-head-ckpt (e.g. varlen_v2_index/spk2idx.json)",
+    )
+    ap.add_argument("--sub-k", type=int, default=3)
+    ap.add_argument("--perturb-std", type=float, default=0.02)
+    ap.add_argument("--seed", type=int, default=20261215)
+    ap.add_argument("--out", type=Path, required=True, help="Output .pt file path")
+    args = ap.parse_args()
+
+    with open(args.spk2idx, "r", encoding="utf-8") as f:
+        spk_meta = json.load(f)
+    class_to_ptn = spk_meta["class_to_ptn115_idx"]
+
+    ptn_ckpt = torch.load(str(args.ptn_ckpt), map_location="cpu", weights_only=False)
+    ptn_sd = ptn_ckpt.get("model", ptn_ckpt)
+    w_ptn = ptn_sd["projection.weight"].float()
+    num_ptn_spks = int(w_ptn.size(0) // 3)
+
+    ov_w = None
+    ov_idx = None
+    if args.base_head_ckpt is not None:
+        bh = torch.load(str(args.base_head_ckpt), map_location="cpu", weights_only=False)
+        bh_sd = bh.get("model", bh)
+        ov_w = bh_sd["projection.weight"].float()
+        if args.base_head_spk2idx is not None:
+            with open(args.base_head_spk2idx, "r", encoding="utf-8") as f:
+                ov_idx = json.load(f)["class_to_ptn115_idx"]
+
+    w_out = build_expanded_subcenter_weights(
+        base_proj_weight=w_ptn,
+        num_ptn_speakers=num_ptn_spks,
+        class_to_ptn115_idx=class_to_ptn,
+        newclass_centroids=args.newclass_centroids,
+        sub_k=args.sub_k,
+        perturb_std=args.perturb_std,
+        seed=args.seed,
+        normalize=True,
+        base_layout="ptn115_blocked",
+        base_override_weight=ov_w,
+        base_override_ptn_indices=ov_idx,
+    )
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "weight": w_out,
+            "num_classes": len(class_to_ptn),
+            "sub_k": int(args.sub_k),
+            "embed_dim": int(w_out.size(1)),
+            "perturb_std": float(args.perturb_std),
+            "ptn_ckpt": str(args.ptn_ckpt),
+            "newclass_centroids": str(args.newclass_centroids) if args.newclass_centroids else None,
+        },
+        str(args.out),
+    )
+    print(
+        json.dumps(
+            {
+                "out": str(args.out),
+                "shape": list(w_out.shape),
+                "num_classes": len(class_to_ptn),
+                "sub_k": int(args.sub_k),
+                "min_norm": round(float(w_out.norm(dim=-1).min().item()), 6),
+                "max_norm": round(float(w_out.norm(dim=-1).max().item()), 6),
+            },
+            indent=2,
+        ),
+        flush=True,
+    )
+
+
+if __name__ == "__main__":
+    main()
