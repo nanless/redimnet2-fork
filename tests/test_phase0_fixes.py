@@ -684,7 +684,7 @@ def test_dataset_varlen_clean_teacher_anchor_retry_and_stratification(tmp_path):
         aug_calls.append({"len": len(seg), "dur_s": dur_s, "strong_decouple": strong_decouple})
         return seg + 50.0
 
-    ds = VarLenAudioDataset(index=index, mode="varlen_distill", augmentor=spy_aug, loo_store=None)
+    ds = VarLenAudioDataset(index=index, mode="varlen_distill", augmentor=spy_aug, loo_store=None, a1_prob=1.0)
 
     # Fetch short crop (0.5-1.0s) from valid row 0 -> Anchor 1 triggers
     item = ds.fetch_item(0, 0.50, 0.75, 0.75, seed=99)

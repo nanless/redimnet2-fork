@@ -1268,7 +1268,7 @@ def build_tidyvoicex_train(workers: int) -> Tuple[Dict[str, List[Any]], Dict[str
 
 def build_seniortalk(workers: int) -> Tuple[Dict[str, List[Any]], Dict[str, Any]]:
     t0 = time.time()
-    spk_num_re = re.compile(r"_D(\d+)")
+    spk_num_re = re.compile(r"_[DS]0*(\d+)")
     meta_re = re.compile(r"_(\d+)_(\d+)-(\d+)_(\d+)-([MF])_?([MF])-")
 
     items: List[Tuple[str, str, str, str, str, int, str]] = []
@@ -1278,8 +1278,8 @@ def build_seniortalk(workers: int) -> Tuple[Dict[str, List[Any]], Dict[str, Any]
             continue
         dir_name = spk_e.name
         m_spk = spk_num_re.search(dir_name)
-        raw_spk = f"D{m_spk.group(1)}" if m_spk else dir_name.replace("seniortalk_mossformergan_", "")
         spk_int = int(m_spk.group(1)) if m_spk else -1
+        raw_spk = f"D{spk_int:03d}" if m_spk else dir_name.replace("seniortalk_mossformergan_", "")
         for f in sorted(os.scandir(spk_e.path), key=lambda e: e.name):
             if not (f.is_file() and f.name.lower().endswith(".wav")):
                 continue

@@ -116,11 +116,16 @@ def apply_rtc_digital_zero(
     rng: random.Random,
     min_frac: float = 0.05,
     max_frac: float = 0.35,
+    min_dur_s: float = 0.75,
 ) -> np.ndarray:
-    """Simulate RTC/AEC digital-zero frame dropouts by zeroing 5%-35% frame-aligned segments."""
+    """Simulate RTC/AEC digital-zero frame dropouts by zeroing 5%-35% frame-aligned segments.
+
+    Guarded to clips with duration >= min_dur_s (default 0.75s) so short 0.25-0.50s
+    sole-vowel utterances are never wiped out.
+    """
     n = len(wav)
     frame_samples = max(1, int(round(0.020 * sr)))  # 20ms RTC packet frame
-    if n < max(int(0.10 * sr), 2 * frame_samples):
+    if n < max(int(round(min_dur_s * sr)), 2 * frame_samples):
         return wav.astype(np.float32, copy=True)
 
     frac = rng.uniform(float(min_frac), float(max_frac))
@@ -169,10 +174,17 @@ def apply_whisper_low_rms(
     wav: np.ndarray,
     sr: int,
     rng: random.Random,
-    target_dbfs_lo: float = -42.0,
-    target_dbfs_hi: float = -30.0,
+    target_dbfs_lo: float = -36.0,
+    target_dbfs_hi: float = -26.0,
 ) -> np.ndarray:
-    """Scale active speech RMS to -42..-30 dBFS and add a light room noise floor."""
+    """Simulate genuine quiet-mic capture that survives per-utterance NormalizeAudio.
+
+    Applies:
+      1) Mild high-frequency spectral tilt (soft/whispered voice & distant mic rolloff),
+      2) Active speech scaling to -36..-26 dBFS,
+      3) Low-SNR (8-16 dB) colored room noise floor,
+      4) 16-bit PCM quantization at the low capture level.
+    """
     y = wav.astype(np.float32, copy=True)
     n = len(y)
     if n == 0:
@@ -194,21 +206,40 @@ def apply_whisper_low_rms(
     if active_rms < 1e-6:
         return y
 
+    # 1) Mild high-frequency spectral tilt (1-pole low-pass tilt typical of soft/distant speech)
+    if n >= 16:
+        tilt_a = rng.uniform(0.20, 0.45)
+        y = signal.lfilter([1.0 - tilt_a], [1.0, -tilt_a], y).astype(np.float32)
+        if n >= win:
+            frames_t = np.lib.stride_tricks.sliding_window_view(y, win)[idx]
+            f_rms_t = np.sqrt(np.mean(frames_t * frames_t, axis=1) + 1e-12)
+            thr_t = float(np.median(f_rms_t))
+            active_rms = float(np.sqrt(np.mean(f_rms_t[f_rms_t >= thr_t] ** 2) + 1e-12))
+        else:
+            active_rms = float(np.sqrt(np.mean(y * y) + 1e-12))
+        if active_rms < 1e-6:
+            return wav.astype(np.float32, copy=True)
+
+    # 2) Scale active speech to -36..-26 dBFS
     target_db = rng.uniform(float(target_dbfs_lo), float(target_dbfs_hi))
     target_rms = 10.0 ** (target_db / 20.0)
     y = y * (target_rms / active_rms)
 
-    # Light room noise floor: 15-25 dB below whisper speech (soft low-pass colored noise)
+    # 3) Low-SNR (8-16 dB) colored room noise floor (survives NormalizeAudio)
     np_rng = np.random.default_rng(rng.randrange(1 << 60))
     noise = np_rng.standard_normal(n).astype(np.float32)
     if n >= 32:
         sos = signal.butter(2, min(2800.0 / (0.5 * sr), 0.95), btype="lowpass", output="sos")
         noise = signal.sosfilt(sos, noise).astype(np.float32)
     n_rms = float(np.sqrt(np.mean(noise * noise) + 1e-12))
-    floor_db = target_db - rng.uniform(15.0, 25.0)
+    floor_db = target_db - rng.uniform(8.0, 16.0)
     floor_rms = 10.0 ** (floor_db / 20.0)
     y = y + noise * (floor_rms / max(n_rms, 1e-8))
-    return np.clip(y, -1.0, 1.0).astype(np.float32)
+
+    # 4) 16-bit PCM quantization at low capture level
+    y = np.clip(y, -1.0, 1.0)
+    y = (np.round(y * 32767.0) / 32767.0).astype(np.float32)
+    return y
 
 
 def apply_hann_edge_fade(wav: np.ndarray, tight_left: bool, tight_right: bool, sr: int = 16000, fade_ms: float = 8.0) -> np.ndarray:
@@ -271,7 +302,12 @@ class ClassroomAugmentor:
         self.sim_rirs: List[Path] = []
         self.classroom_rirs: List[Path] = []
 
-        if aug_cache and aug_cache.exists() and (musan_root is not None or sim_rir_root is not None):
+        use_disk_pools = (musan_root is not None or sim_rir_root is not None or classroom_rir_list is not None)
+        explicit_custom_cache = (aug_cache is not None and aug_cache != DEFAULT_AUG_CACHE)
+        if explicit_custom_cache and not aug_cache.exists():
+            raise FileNotFoundError(f"Requested aug_file_lists cache does not exist: {aug_cache}")
+
+        if aug_cache and aug_cache.exists() and (use_disk_pools or explicit_custom_cache):
             cached = json.loads(aug_cache.read_text(encoding="utf-8"))
             for x in cached.get("musan", []):
                 p = Path(x)
@@ -307,6 +343,30 @@ class ClassroomAugmentor:
 
         self.musan_files = self.musan_noise + self.musan_music + self.musan_speech
         self.rir_files = (self.sim_rirs + self.classroom_rirs) if enable_classroom_channel else self.sim_rirs
+
+        # Startup spot-check: verify 5 files per active RIR/MUSAN pool exist on disk (catches missing cloud mounts!)
+        if use_disk_pools or explicit_custom_cache:
+            pools_to_check = [
+                ("musan", self.musan_files),
+                ("sim_rirs", self.sim_rirs),
+            ]
+            if enable_classroom_channel:
+                pools_to_check.append(("classroom_rirs", self.classroom_rirs))
+            for pool_name, pool_paths in pools_to_check:
+                if not pool_paths:
+                    if explicit_custom_cache:
+                        raise FileNotFoundError(
+                            f"Augmentation pool {pool_name!r} is empty in {aug_cache}"
+                        )
+                    continue
+                n_p = len(pool_paths)
+                sample_idxs = sorted({min(n_p - 1, (k * (n_p - 1)) // 4) for k in range(5)})
+                missing = [str(pool_paths[i]) for i in sample_idxs if not pool_paths[i].exists()]
+                if missing:
+                    raise FileNotFoundError(
+                        f"Augmentation pool {pool_name!r} missing {len(missing)}/{len(sample_idxs)} "
+                        f"spot-checked files (first missing: {missing[0]})"
+                    )
 
     def _add_noise(self, wav: np.ndarray, snr_lo: float, snr_hi: float, rng: random.Random) -> np.ndarray:
         cats = []
@@ -399,10 +459,16 @@ class ClassroomAugmentor:
                 y = _apply_codec_agc_sim(y, self.sr, rng)
 
         if self.enable_v3_augs:
-            if rng.random() < self.rtc_zero_prob:
-                y = apply_rtc_digital_zero(y, self.sr, rng)
+            did_whisper = False
             if rng.random() < self.whisper_rms_prob:
-                return apply_whisper_low_rms(y, self.sr, rng)
+                y = apply_whisper_low_rms(y, self.sr, rng)
+                did_whisper = True
+            # Run RTC digital-zero AFTER whisper (so noise floor never fills digital zeros)
+            # and strictly guard to dur_s >= 0.75s (never wiping 0.25-0.50s sole vowels)
+            if dur_s >= 0.75 and rng.random() < self.rtc_zero_prob:
+                y = apply_rtc_digital_zero(y, self.sr, rng)
+            if did_whisper:
+                return np.clip(y, -1.0, 1.0).astype(np.float32)
 
         gain = 10.0 ** (rng.uniform(-6.0, 3.0) / 20.0)
         return np.clip(y * gain, -1.0, 1.0).astype(np.float32)

@@ -114,12 +114,19 @@ def build_expanded_subcenter_weights(
     base_override_ptn_indices: Optional[Sequence[int]] = None,
     newclass_speaker_names: Optional[Sequence[str]] = None,
     center_new_by_corpus: bool = True,
+    center_gamma: float = 0.50,
+    target_norm: Optional[float] = None,
+    new_perturb_std: Optional[float] = None,
 ) -> torch.Tensor:
     """Zero-shock build of expanded [N_total * sub_k, D] Sub-Center weights for V3.
 
     Existing slots (class_to_ptn115_idx[c] >= 0) are initialized from PTN-115 / E1_r2;
     new slots (class_to_ptn115_idx[c] < 0, e.g. cls_id >= 119274) are initialized from
-    real extracted L2-normalized centroids + k=0 +/- perturb_std orthogonal perturbation.
+    real extracted L2-normalized centroids + k=0 +/- new_perturb_std orthogonal perturbation.
+
+    When ``target_norm`` is provided (e.g. 0.355 matching PTN-115 native norm), PTN base
+    slots preserve their native norms (instead of normalizing to 1.0) and new-class
+    subcenter weights are scaled to ``target_norm``, preserving the native angular head LR.
     """
     assert base_proj_weight.ndim == 2, f"Expected 2D base_proj_weight, got {tuple(base_proj_weight.shape)}"
     dim = int(base_proj_weight.size(1))
@@ -150,6 +157,7 @@ def build_expanded_subcenter_weights(
     gen = torch.Generator(device=device).manual_seed(int(seed))
     full_w = torch.empty((num_total, sub_k, dim), dtype=torch.float32, device=device)
 
+    preserve_base_norm = (target_norm is not None)
     if n_base_slots > 0:
         base_ptn_idx = idx_t[base_mask]
         if layout == "ptn115_blocked":
@@ -157,23 +165,37 @@ def build_expanded_subcenter_weights(
             blocked = base_proj_weight.float().view(3, num_ptn_speakers, dim)
             if sub_k == 3:
                 sel = blocked[:, base_ptn_idx, :].transpose(0, 1).contiguous()  # (N_base, 3, D)
-                if normalize or perturb_std > 0.0:
+                if preserve_base_norm:
+                    if perturb_std > 0.0:
+                        orig_norms = sel.norm(dim=-1, keepdim=True)
+                        sel = _perturb_existing_subcenters(sel, perturb_std=perturb_std, generator=gen) * orig_norms
+                elif normalize or perturb_std > 0.0:
                     sel = _perturb_existing_subcenters(sel, perturb_std=perturb_std, generator=gen)
             elif sub_k == 1:
                 sel = blocked[0, base_ptn_idx, :].unsqueeze(1)
-                if normalize:
+                if normalize and not preserve_base_norm:
                     sel = F.normalize(sel, dim=-1)
             else:
+                orig_norms = blocked[0, base_ptn_idx, :].norm(dim=-1, keepdim=True).unsqueeze(1)
                 sel = _make_orthogonal_subcenters(blocked[0, base_ptn_idx, :], sub_k, perturb_std, gen)
+                if preserve_base_norm:
+                    sel = sel * orig_norms
         elif layout == "single_center":
             assert base_proj_weight.size(0) == num_ptn_speakers
             sel_c0 = base_proj_weight.float()[base_ptn_idx]
+            orig_norms = sel_c0.norm(dim=-1, keepdim=True).unsqueeze(1)
             sel = _make_orthogonal_subcenters(sel_c0, sub_k, perturb_std, gen)
+            if preserve_base_norm:
+                sel = sel * orig_norms
         elif layout == "subcenter_interleaved":
             assert base_proj_weight.size(0) == sub_k * num_ptn_speakers
             inter = base_proj_weight.float().view(num_ptn_speakers, sub_k, dim)
             sel = inter[base_ptn_idx]
-            if normalize or perturb_std > 0.0:
+            if preserve_base_norm:
+                if perturb_std > 0.0:
+                    orig_norms = sel.norm(dim=-1, keepdim=True)
+                    sel = _perturb_existing_subcenters(sel, perturb_std=perturb_std, generator=gen) * orig_norms
+            elif normalize or perturb_std > 0.0:
                 sel = _perturb_existing_subcenters(sel, perturb_std=perturb_std, generator=gen)
         else:
             raise ValueError(f"Unknown base_layout: {layout!r}")
@@ -198,11 +220,25 @@ def build_expanded_subcenter_weights(
                         torch.tensor(ov_keep, dtype=torch.long, device=device)
                     ]
             if ov.ndim == 2 and ov.size(0) == len(ov_slots):
+                ov_norms = ov.norm(dim=-1, keepdim=True).unsqueeze(1)
                 ov_sub = _make_orthogonal_subcenters(ov, sub_k, perturb_std, gen)
+                if preserve_base_norm:
+                    ov_sub = ov_sub * ov_norms
             elif ov.ndim == 3 and ov.size(0) == len(ov_slots) and ov.size(1) == sub_k:
-                ov_sub = _perturb_existing_subcenters(ov, perturb_std, gen)
+                if preserve_base_norm and perturb_std <= 0.0:
+                    ov_sub = ov
+                elif preserve_base_norm:
+                    ov_sub = _perturb_existing_subcenters(ov, perturb_std, gen) * ov.norm(dim=-1, keepdim=True)
+                else:
+                    ov_sub = _perturb_existing_subcenters(ov, perturb_std, gen)
             elif ov.ndim == 2 and ov.size(0) == len(ov_slots) * sub_k:
-                ov_sub = _perturb_existing_subcenters(ov.view(len(ov_slots), sub_k, dim), perturb_std, gen)
+                ov3 = ov.view(len(ov_slots), sub_k, dim)
+                if preserve_base_norm and perturb_std <= 0.0:
+                    ov_sub = ov3
+                elif preserve_base_norm:
+                    ov_sub = _perturb_existing_subcenters(ov3, perturb_std, gen) * ov3.norm(dim=-1, keepdim=True)
+                else:
+                    ov_sub = _perturb_existing_subcenters(ov3, perturb_std, gen)
             else:
                 raise ValueError(f"Incompatible base_override_weight shape {tuple(ov.shape)} for {len(ov_slots)} slots")
             full_w[ov_slots] = ov_sub
@@ -222,7 +258,13 @@ def build_expanded_subcenter_weights(
         norms = c_new.norm(dim=-1)
         assert bool((norms > 1e-6).all()), f"newclass_centroids has zero-norm rows (min={norms.min().item()})"
         c_new = F.normalize(c_new, dim=-1)
-        if center_new_by_corpus and newclass_speaker_names is not None and len(newclass_speaker_names) == n_new_slots:
+        gamma = float(center_gamma)
+        if (
+            center_new_by_corpus
+            and gamma > 0.0
+            and newclass_speaker_names is not None
+            and len(newclass_speaker_names) == n_new_slots
+        ):
             from collections import defaultdict
             corp_groups = defaultdict(list)
             for local_i, spk in enumerate(newclass_speaker_names):
@@ -234,12 +276,15 @@ def build_expanded_subcenter_weights(
                     idx_g = torch.tensor(idxs, dtype=torch.long, device=device)
                     sub = c_new[idx_g]
                     mu = sub.mean(dim=0, keepdim=True)
-                    diff = sub - mu
+                    diff = sub - gamma * mu
                     diff_norm = diff.norm(dim=-1, keepdim=True)
                     safe = diff_norm > 1e-5
                     c_centered[idx_g] = torch.where(safe, diff / diff_norm.clamp_min(1e-5), sub)
             c_new = c_centered
-        new_sub = _make_orthogonal_subcenters(c_new, sub_k=sub_k, perturb_std=perturb_std, generator=gen)
+        eff_new_perturb = float(perturb_std) if new_perturb_std is None else float(new_perturb_std)
+        new_sub = _make_orthogonal_subcenters(c_new, sub_k=sub_k, perturb_std=eff_new_perturb, generator=gen)
+        if target_norm is not None:
+            new_sub = new_sub * float(target_norm)
         full_w[new_mask] = new_sub
 
     out = full_w.contiguous().view(num_total * sub_k, dim)
@@ -492,6 +537,9 @@ def main() -> None:
     )
     ap.add_argument("--sub-k", type=int, default=3)
     ap.add_argument("--perturb-std", type=float, default=0.02)
+    ap.add_argument("--new-perturb-std", type=float, default=None)
+    ap.add_argument("--center-gamma", type=float, default=0.50)
+    ap.add_argument("--target-norm", type=float, default=None)
     ap.add_argument("--seed", type=int, default=20261215)
     ap.add_argument("--out", type=Path, required=True, help="Output .pt file path")
     args = ap.parse_args()
@@ -523,10 +571,14 @@ def main() -> None:
         sub_k=args.sub_k,
         perturb_std=args.perturb_std,
         seed=args.seed,
-        normalize=True,
+        normalize=(args.target_norm is None),
         base_layout="ptn115_blocked",
         base_override_weight=ov_w,
         base_override_ptn_indices=ov_idx,
+        newclass_speaker_names=spk_meta.get("new_class_speakers"),
+        center_gamma=args.center_gamma,
+        target_norm=args.target_norm,
+        new_perturb_std=args.new_perturb_std,
     )
     args.out.parent.mkdir(parents=True, exist_ok=True)
     torch.save(

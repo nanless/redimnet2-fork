@@ -92,7 +92,7 @@ def test_expanded_subcenter_corpus_centering_reduces_cone():
     w_cen = build_expanded_subcenter_weights(
         base_proj_weight=base_w, num_ptn_speakers=10, class_to_ptn115_idx=c2ptn,
         newclass_centroids=raw_c, sub_k=3, perturb_std=0.0,
-        newclass_speaker_names=names, center_new_by_corpus=True,
+        newclass_speaker_names=names, center_new_by_corpus=True, center_gamma=1.0,
     ).view(30, 3, 32)[10:, 0, :]
 
     sim_raw = w_raw @ w_raw.T

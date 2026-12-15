@@ -22,7 +22,7 @@ import struct
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 import torch
@@ -50,7 +50,7 @@ from tools.varlen_data.subcenter_warmstart import (
     build_subcenter_weights_from_ptn115,
     dual_anchor_and_relational_distill_loss,
 )
-from tools.varlen_train.augs_classroom import ClassroomAugmentor
+from tools.varlen_train.augs_classroom import ClassroomAugmentor, DEFAULT_AUG_CACHE
 from tools.varlen_train.dataset_varlen import (
     LONG_BUCKET_WEIGHTS,
     MED_LONG_BUCKETS,
@@ -131,6 +131,40 @@ def update_ema_backbone_(ema_backbone: nn.Module, backbone: nn.Module, decay: fl
             be.mul_(decay).add_(bm, alpha=one_minus)
         elif ne.endswith("num_batches_tracked"):
             be.copy_(bm)
+
+
+def compute_dead_class_ids(index: VarLenArrowIndex, num_classes: int) -> Set[int]:
+    """Return every class_id in [0, num_classes) with 0 valid rows in index."""
+    active = np.zeros(int(num_classes), dtype=bool)
+    valid_cids = index.class_id[index.valid_mask]
+    valid_cids = valid_cids[(valid_cids >= 0) & (valid_cids < int(num_classes))]
+    active[valid_cids] = True
+    return set(int(c) for c in np.flatnonzero(~active))
+
+
+def register_base_head_grad_hook(
+    head: nn.Module,
+    new_class_start: int,
+    sub_k: int,
+    base_head_lr_mult: Optional[float],
+    head_lr_mult: float,
+) -> Optional[object]:
+    """Scale gradients on PTN base head rows (< new_class_start * sub_k) by base_head_lr_mult / head_lr_mult."""
+    if base_head_lr_mult is None or head_lr_mult <= 0.0:
+        return None
+    ratio = float(base_head_lr_mult) / float(head_lr_mult)
+    base_row_end = int(new_class_start) * int(sub_k)
+    if abs(ratio - 1.0) <= 1e-8 or base_row_end <= 0:
+        return None
+    base_row_end = min(base_row_end, int(head.weight.size(0)))
+
+    def _scale_base_grad(grad: torch.Tensor) -> torch.Tensor:
+        if grad is None:
+            return grad
+        grad[:base_row_end].mul_(ratio)
+        return grad
+
+    return head.weight.register_hook(_scale_base_grad)
 
 
 def build_optimizer_param_groups(
@@ -328,6 +362,7 @@ def build_epoch_microbatches(
     bucket_scale: float = 1.0,
     total_pool_size: Optional[int] = None,
     domain_ratios: Optional[Tuple[float, ...]] = None,
+    spk_temp_alpha: Optional[float] = None,
 ) -> List[List[Tuple[int, float, float, float, int]]]:
     """Build rank-synchronized micro-batch specs for one epoch.
 
@@ -339,7 +374,7 @@ def build_epoch_microbatches(
     if total_pool_size is None:
         total_pool_size = max(3_000_000, steps_per_epoch * max(120, fixed5s_batch) * max(1, world_size))
 
-    spk_alpha = 0.50 if mode == "e4_stage3" else 0.65
+    spk_alpha = float(spk_temp_alpha) if spk_temp_alpha is not None else (0.50 if mode == "e4_stage3" else 0.65)
     microbatches: List[List[Tuple[int, float, float, float, int]]] = []
     if mode == "e1_fixed5s":
         pool = index.build_reweighted_pool(
@@ -383,9 +418,9 @@ def build_epoch_microbatches(
         return [int(arr[j]) for j in idxs]
 
     # Paired-Duration K=2: every optimizer step gets 1 short/med + 1 med/long micro-batch
-    # In Stage-3 Joint LM (e4_stage3), shift long half to 90% >=4.5s true LM duration while keeping short half active
+    # In Stage-3 Joint LM (e4_stage3), shift long half to 80% >=4.5s true LM duration while keeping short half active
     s_weights = (0.15, 0.25, 0.30, 0.30) if mode == "e4_stage3" else SHORT_BUCKET_WEIGHTS
-    l_weights = (0.10, 0.35, 0.30, 0.15, 0.10) if mode == "e4_stage3" else LONG_BUCKET_WEIGHTS
+    l_weights = (0.05, 0.15, 0.40, 0.25, 0.15) if mode == "e4_stage3" else LONG_BUCKET_WEIGHTS
     for st in range(steps_per_epoch):
         b_short = sched_rng.choices(SHORT_MED_BUCKETS, weights=s_weights, k=1)[0]
         b_long = sched_rng.choices(MED_LONG_BUCKETS, weights=l_weights, k=1)[0]
@@ -443,6 +478,9 @@ def init_model_from_ptn115(
     enable_spec_aug: bool = False,
     excluded_classes: Optional[Sequence[int]] = None,
     init_bias_override: Optional[float] = None,
+    center_gamma: float = 0.50,
+    head_target_norm: Optional[float] = None,
+    new_subcenter_perturb: Optional[float] = None,
 ) -> Tuple[CombinedModel, int]:
     with open(ptn_cfg_path, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
@@ -501,19 +539,32 @@ def init_model_from_ptn115(
             n_ptn_spks = w_ptn.size(0) // 3
             has_new_classes = any(int(i) < 0 for i in class_to_ptn)
             if has_new_classes or newclass_centroids_path is not None:
-                eff_perturb = float(subcenter_perturb) if subcenter_perturb > 0.0 else 0.02
+                use_target_norm = (
+                    float(head_target_norm)
+                    if (head_target_norm is not None and float(head_target_norm) > 0.0)
+                    else None
+                )
+                if new_subcenter_perturb is not None and float(new_subcenter_perturb) >= 0.0:
+                    base_perturb = float(subcenter_perturb)
+                    new_perturb = float(new_subcenter_perturb)
+                else:
+                    base_perturb = float(subcenter_perturb) if subcenter_perturb > 0.0 else 0.02
+                    new_perturb = None
                 w_init = build_expanded_subcenter_weights(
                     base_proj_weight=w_ptn,
                     num_ptn_speakers=n_ptn_spks,
                     class_to_ptn115_idx=class_to_ptn,
                     newclass_centroids=newclass_centroids_path,
                     sub_k=sub_k,
-                    perturb_std=eff_perturb,
+                    perturb_std=base_perturb,
                     seed=20261215,
-                    normalize=True,
+                    normalize=(use_target_norm is None),
                     base_layout="ptn115_blocked",
                     newclass_speaker_names=spk_meta.get("new_class_speakers"),
                     center_new_by_corpus=True,
+                    center_gamma=float(center_gamma),
+                    target_norm=use_target_norm,
+                    new_perturb_std=new_perturb,
                 )
             elif use_subcenter:
                 w_init = build_subcenter_weights_from_ptn115(w_ptn, n_ptn_spks, class_to_ptn)
@@ -576,13 +627,22 @@ def main():
     ap.add_argument("--num-workers", type=int, default=8)
     ap.add_argument("--log-interval", type=int, default=50)
     ap.add_argument("--kd-scale", type=float, default=4.0)
+    ap.add_argument("--enable-ema-distill", action="store_true", help="Use online Anchor-1 ema_backbone self-distillation in e3_distill")
+    ap.add_argument("--ema-decay", type=float, default=0.999, help="EMA decay for ema_backbone")
     ap.add_argument("--head-lr-mult", type=float, default=1.0)
+    ap.add_argument("--base-head-lr-mult", type=float, default=None, help="Optional separate LR multiplier for PTN base head rows (< new_class_start * sub_k)")
+    ap.add_argument("--center-gamma", type=float, default=0.50, help="Soft partial per-corpus centering gamma for new-class warmstart")
+    ap.add_argument("--head-target-norm", type=float, default=0.355, help="Target weight norm for new-class head slots (<=0.0 for legacy unit norm=1.0)")
+    ap.add_argument("--new-subcenter-perturb", type=float, default=0.15, help="Orthogonal K=3 perturbation std for new classes (leaving PTN base untouched when --subcenter-perturb=0)")
     ap.add_argument("--lanbuda", type=float, default=0.7)
     ap.add_argument("--init-bias", type=float, default=None, help="Optional override for SphereFace2 initial bias")
     ap.add_argument("--bias-no-wd", action="store_true")
     ap.add_argument("--slow-bn-momentum", type=float, default=0.5)
     ap.add_argument("--no-bn-freeze", action="store_true", help="In e4_stage3 ep>=2, use slow BN momentum (0.15) instead of hard BN eval() freeze")
     ap.add_argument("--subcenter-perturb", type=float, default=0.0)
+    ap.add_argument("--spk-temp-alpha", type=float, default=0.65, help="Speaker sampling temperature exponent (0.65 for V2, 0.75 for V3.1)")
+    ap.add_argument("--stage3-long-weight", type=float, default=0.67, help="Long microbatch loss weight in e4_stage3 (short gets 1 - w)")
+    ap.add_argument("--aug-file-lists", type=Path, default=None, help="Optional path to aug_file_lists JSON (e.g. varlen_v3_index/aug_file_lists_v3.json)")
     ap.add_argument("--resume", type=Path, default=None, help="Resume full training state from last_state.pt")
     ap.add_argument("--save-state-every", type=int, default=500, help="Save rolling last_state.pt every N steps")
     ap.add_argument("--no-aug", action="store_true")
@@ -615,26 +675,43 @@ def main():
         allow_gray_b3=False,
     )
     need_distill = args.mode in ("e3_distill", "e4_stage3")
+    enable_kd = bool(need_distill and args.kd_scale > 0.0)
     loo_ready = (centroid_dir / "spk_total_sum.npy").exists()
-    if need_distill and not loo_ready and not args.allow_no_loo:
+    if enable_kd and not args.enable_ema_distill and not loo_ready and not args.allow_no_loo:
         raise FileNotFoundError(
             f"LOO centroids required for {args.mode} not found in {centroid_dir}. "
             "Wait for extract_lm1_loo_centroids.py to complete."
         )
-    loo_store = LOOCentroidStore(centroid_dir) if (need_distill and loo_ready) else None
+    loo_store = LOOCentroidStore(centroid_dir) if (enable_kd and loo_ready) else None
+    aug_cache_path = args.aug_file_lists if args.aug_file_lists is not None else DEFAULT_AUG_CACHE
     aug = None if args.no_aug else ClassroomAugmentor(
+        aug_cache=aug_cache_path,
         enable_classroom_channel=(args.mode != "e1_fixed5s"),
         stage3_gentle_long=(args.mode == "e4_stage3"),
         enable_v3_augs=args.enable_v3_augs,
     )
-    ds_mode = "fixed5s" if args.mode == "e1_fixed5s" else ("varlen_distill" if need_distill else "varlen")
-    audio_ds = VarLenAudioDataset(index=index, mode=ds_mode, augmentor=aug, loo_store=loo_store)
+    ds_mode = "fixed5s" if args.mode == "e1_fixed5s" else ("varlen_distill" if enable_kd else "varlen")
+    audio_ds = VarLenAudioDataset(
+        index=index,
+        mode=ds_mode,
+        augmentor=aug,
+        loo_store=loo_store,
+        enable_kd=enable_kd,
+    )
+
+    spk2idx_path = args.index_dir / "spk2idx.json"
+    with open(spk2idx_path, "r", encoding="utf-8") as f:
+        spk_meta_hdr = json.load(f)
+    total_num_classes = int(spk_meta_hdr["num_classes"])
+    new_class_start = int(spk_meta_hdr.get("new_class_start", total_num_classes))
+    dead_class_ids = compute_dead_class_ids(index, total_num_classes)
+    head_excluded_classes = sorted(excl_dups | dead_class_ids)
 
     model, num_classes = init_model_from_ptn115(
         mode=args.mode,
         ptn_ckpt_path=args.ptn_ckpt,
         ptn_cfg_path=args.ptn_cfg,
-        spk2idx_path=args.index_dir / "spk2idx.json",
+        spk2idx_path=spk2idx_path,
         init_backbone_from=args.init_from,
         world_size=world_size,
         lanbuda=args.lanbuda,
@@ -642,10 +719,20 @@ def main():
         subcenter_perturb=args.subcenter_perturb,
         newclass_centroids_path=args.newclass_centroids,
         enable_spec_aug=args.enable_spec_aug,
-        excluded_classes=sorted(excl_dups),
+        excluded_classes=head_excluded_classes,
         init_bias_override=args.init_bias,
+        center_gamma=args.center_gamma,
+        head_target_norm=(args.head_target_norm if args.head_target_norm > 0.0 else None),
+        new_subcenter_perturb=args.new_subcenter_perturb,
     )
     model = model.to(device)
+    register_base_head_grad_hook(
+        model.projection,
+        new_class_start=new_class_start,
+        sub_k=model.projection.sub_k,
+        base_head_lr_mult=args.base_head_lr_mult,
+        head_lr_mult=args.head_lr_mult,
+    )
 
     param_groups = build_optimizer_param_groups(
         model,
@@ -662,14 +749,14 @@ def main():
 
     ema_backbone = None
     lm1_teacher = None
-    if args.mode == "e3_distill" and args.kd_scale > 0.0 and args.lm1_ckpt.exists():
-        lm1_teacher = load_frozen_backbone(args.ptn_cfg, args.lm1_ckpt, device)
-    elif args.mode == "e4_stage3":
+    if args.mode == "e4_stage3" or (args.mode == "e3_distill" and args.enable_ema_distill and args.kd_scale > 0.0):
         ema_backbone = copy.deepcopy(model.backbone).eval()
         if hasattr(getattr(ema_backbone, "spec", None), "specaug"):
             ema_backbone.spec.specaug = nn.Identity()
         for p in ema_backbone.parameters():
             p.requires_grad_(False)
+    elif args.mode == "e3_distill" and args.kd_scale > 0.0 and args.lm1_ckpt.exists():
+        lm1_teacher = load_frozen_backbone(args.ptn_cfg, args.lm1_ckpt, device)
 
     total_steps = args.epochs * args.steps_per_epoch
     global_step = 0
@@ -711,7 +798,10 @@ def main():
     if rank == 0:
         print(
             f"[Start {args.mode}] world_size={world_size} classes={num_classes} excl_dups={len(excl_dups)} "
-            f"loo_store={loo_store is not None} a1_teacher={'lm1' if lm1_teacher else ('ema' if ema_backbone else 'none')} "
+            f"dead_classes={len(dead_class_ids)} head_excluded={len(head_excluded_classes)} "
+            f"ds_mode={ds_mode} enable_kd={enable_kd} loo_store={loo_store is not None} "
+            f"a1_teacher={'ema' if ema_backbone else ('lm1' if lm1_teacher else 'none')} "
+            f"ema_decay={args.ema_decay} spk_temp_alpha={args.spk_temp_alpha} "
             f"steps={total_steps} peak_lr={args.peak_lr} fixed5s_batch={args.fixed5s_batch}",
             flush=True,
         )
@@ -733,6 +823,7 @@ def main():
             fixed5s_batch=args.fixed5s_batch,
             bucket_scale=args.bucket_scale,
             domain_ratios=parsed_dom_ratios,
+            spk_temp_alpha=args.spk_temp_alpha,
         )
         n_micro = 2 if is_paired else 1
         skip_steps = resume_step_in_epoch if ep == start_epoch else 0
@@ -793,8 +884,8 @@ def main():
                 a1_len = batch["anchor1_len"]
 
                 # Compute online Anchor 1 embeddings for the 35% decoupled / single-rec fallback items
-                a1_teacher = lm1_teacher if args.mode == "e3_distill" else ema_backbone
-                if need_distill and args.kd_scale > 0.0 and a1_teacher is not None and (a1_len > 0).any():
+                a1_teacher = ema_backbone if ema_backbone is not None else lm1_teacher
+                if enable_kd and a1_teacher is not None and (a1_len > 0).any():
                     need_a1 = a1_len > 0
                     max_l1 = int(a1_len[need_a1].max().item())
                     a1_w_gpu = a1_wav[need_a1, :max_l1].to(device, non_blocking=True)
@@ -813,6 +904,12 @@ def main():
                     anc_emb[need_a1_gpu] = e_a1
                     has_anc[need_a1_gpu] = True
 
+                if args.mode == "e4_stage3" and n_micro == 2:
+                    lw = float(args.stage3_long_weight)
+                    mb_weight = lw if (wav.size(1) > 32000) else (1.0 - lw)
+                else:
+                    mb_weight = 1.0 / float(n_micro)
+
                 use_nosync = (world_size > 1) and (m_i < n_micro - 1)
                 sync_ctx = ddp_model.no_sync() if use_nosync else torch.enable_grad()
                 with sync_ctx:
@@ -830,7 +927,7 @@ def main():
                         use_bf16=(device.type == "cuda"),
                     )
                     with torch.amp.autocast(device_type=device.type, enabled=False):
-                        if need_distill and args.kd_scale > 0.0 and has_anc.any():
+                        if enable_kd and has_anc.any():
                             loss_kd = dual_anchor_and_relational_distill_loss(
                                 emb.float(),
                                 anc_emb.float(),
@@ -841,7 +938,7 @@ def main():
                             )
                         else:
                             loss_kd = loss_sf2.new_zeros(())
-                        micro_loss = (loss_sf2 + loss_kd) / float(n_micro)
+                        micro_loss = (loss_sf2 + loss_kd) * mb_weight
 
                     if not torch.isfinite(micro_loss):
                         raise RuntimeError(
@@ -850,16 +947,16 @@ def main():
                         )
                     micro_loss.backward()
 
-                step_loss_sf2 += float(loss_sf2.item()) / float(n_micro)
-                step_loss_kd += float(loss_kd.item()) / float(n_micro)
-                step_pos_cos += float(pos_cos.mean().item()) / float(n_micro)
+                step_loss_sf2 += float(loss_sf2.item()) * mb_weight
+                step_loss_kd += float(loss_kd.item()) * mb_weight
+                step_pos_cos += float(pos_cos.mean().item()) * mb_weight
 
             grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip).item())
             optimizer.step()
             global_step += 1
 
             if ema_backbone is not None:
-                update_ema_backbone_(ema_backbone, model.backbone, decay=0.9995)
+                update_ema_backbone_(ema_backbone, model.backbone, decay=float(args.ema_decay))
 
             if (
                 args.save_state_every > 0
@@ -867,6 +964,9 @@ def main():
                 and st < args.steps_per_epoch
             ):
                 if world_size > 1:
+                    sync_bn_running_stats_(model.backbone)
+                    if ema_backbone is not None:
+                        sync_bn_running_stats_(ema_backbone)
                     dist.barrier()
                 if rank == 0:
                     save_rolling_state(

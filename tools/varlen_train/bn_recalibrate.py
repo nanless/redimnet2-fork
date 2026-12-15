@@ -90,7 +90,7 @@ def main():
             m.momentum = None  # Exact cumulative moving average over all 2*steps batches
     backbone = backbone.to(device).train()
 
-    excl_dups = load_excluded_dup_classes(args.index_dir / "lm1_loo_centroids")
+    excl_dups = load_excluded_dup_classes(args.index_dir / "lm1_loo_centroids", index_dir=args.index_dir)
     index = VarLenArrowIndex(args.index_dir / "varlen_index.arrow", excluded_classes=excl_dups)
     aug = None if args.clean_bn else ClassroomAugmentor(enable_classroom_channel=True)
     audio_ds = VarLenAudioDataset(index=index, mode="varlen", augmentor=aug, loo_store=None)

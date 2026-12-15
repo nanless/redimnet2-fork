@@ -469,7 +469,7 @@ def test_augs_classroom_v3_rtc_zero_whisper_rms_and_backward_compat():
         assert np.allclose(out[nz], speech[nz])
     assert max(zero_fracs) - min(zero_fracs) > 0.10
 
-    # 3b. whisper_low_rms scales active speech to -42..-30 dBFS + light room floor
+    # 3b. whisper_low_rms scales active speech to -36..-26 dBFS + low-SNR room floor + HF tilt + 16-bit PCM quant
     rms_dbs = []
     for sd in range(20):
         out = apply_whisper_low_rms(speech, sr, random.Random(200 + sd))
@@ -478,7 +478,7 @@ def test_augs_classroom_v3_rtc_zero_whisper_rms_and_backward_compat():
         rms = float(np.sqrt(np.mean(out * out) + 1e-12))
         db = 20.0 * math.log10(max(rms, 1e-8))
         rms_dbs.append(db)
-        assert -43.5 <= db <= -28.5, f"Whisper RMS out of expected range: {db:.2f} dBFS"
+        assert -37.5 <= db <= -24.5, f"Whisper RMS out of expected range: {db:.2f} dBFS"
     assert max(rms_dbs) - min(rms_dbs) > 4.0
 
     # 3c. Backward compatibility: default enable_v3_augs=False vs opt-in enable_v3_augs=True
@@ -492,7 +492,9 @@ def test_augs_classroom_v3_rtc_zero_whisper_rms_and_backward_compat():
     out_v3 = aug_v3(speech, dur_s=2.0, sub_tier=10, rng=random.Random(77))
     assert out_v3.shape == speech.shape and np.isfinite(out_v3).all()
     rms_v3_db = 20.0 * math.log10(max(float(np.sqrt(np.mean(out_v3 * out_v3) + 1e-12)), 1e-8))
-    assert -45.0 <= rms_v3_db <= -28.0
+    assert -40.0 <= rms_v3_db <= -24.0
+    # RTC digital zero runs AFTER whisper, so exact 0.0 dropout frames survive!
+    assert float((out_v3 == 0.0).mean()) >= 0.04
 
 
 # 4. dataset_varlen: random single-mic 8ch, 48kHz->16kHz resample, King VAD trim, 6-domain bucket stratification

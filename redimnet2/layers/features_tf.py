@@ -424,31 +424,58 @@ class MaskedSpecAug(nn.Module):
         if not self.training:
             return x
         bsz, n_freq, n_time = x.shape
-        out = x.clone()
         f_lo, f_hi = int(self.freq_mask_width[0]), int(self.freq_mask_width[1])
         t_lo, t_hi = int(self.time_mask_width[0]), int(self.time_mask_width[1])
         dev = x.device
-        for b in range(bsz):
-            if mask is not None:
-                t_valid = int((mask[b, 0] > 0.5).sum().item())
-            else:
-                t_valid = n_time
-            if t_valid < self.min_valid_frames:
-                continue
-            max_tw = min(t_hi, max(1, int(math.floor(t_valid * self.max_time_mask_ratio))))
-            if max_tw > t_lo and self.num_time_masks > 0:
-                for _ in range(self.num_time_masks):
-                    t_len = int(torch.randint(t_lo, max_tw + 1, (1,), device=dev).item())
-                    if t_len > 0 and t_len < t_valid:
-                        t_pos = int(torch.randint(0, t_valid - t_len + 1, (1,), device=dev).item())
-                        out[b, :, t_pos : t_pos + t_len] = 0.0
-            max_fw = min(f_hi, max(0, n_freq - self.freq_start_bin))
-            if max_fw > f_lo and self.num_freq_masks > 0:
-                for _ in range(self.num_freq_masks):
-                    f_len = int(torch.randint(f_lo, max_fw + 1, (1,), device=dev).item())
-                    if f_len > 0 and (self.freq_start_bin + f_len) <= n_freq:
-                        f_pos = int(torch.randint(self.freq_start_bin, n_freq - f_len + 1, (1,), device=dev).item())
-                        out[b, f_pos : f_pos + f_len, :t_valid] = 0.0
+
+        # Fully vectorized GPU mask generation (zero per-sample .item() GPU->CPU syncs)
+        if mask is not None:
+            t_valid = (mask.reshape(bsz, n_time) > 0.5).sum(dim=-1).long()
+        else:
+            t_valid = torch.full((bsz,), n_time, device=dev, dtype=torch.long)
+
+        eligible = t_valid >= self.min_valid_frames  # (B,)
+        t_arange = torch.arange(n_time, device=dev, dtype=torch.long).view(1, 1, n_time)
+        t_drop = torch.zeros((bsz, 1, n_time), device=dev, dtype=torch.bool)
+
+        if t_hi > t_lo and self.num_time_masks > 0:
+            max_tw = torch.floor(t_valid.float() * self.max_time_mask_ratio).long().clamp(min=1, max=t_hi)
+            t_act = eligible & (max_tw > t_lo)
+            t_span = (max_tw - t_lo + 1).clamp_min(1).float()
+            for _ in range(self.num_time_masks):
+                u_len = torch.rand((bsz,), device=dev)
+                t_len = (t_lo + torch.floor(u_len * t_span).long()).minimum(max_tw)
+                t_ok = t_act & (t_len > 0) & (t_len < t_valid)
+                pos_max = (t_valid - t_len).clamp_min(0)
+                u_pos = torch.rand((bsz,), device=dev)
+                t_pos = torch.floor(u_pos * (pos_max + 1).float()).long().minimum(pos_max)
+                cur_t = (
+                    t_ok.view(bsz, 1, 1)
+                    & (t_arange >= t_pos.view(bsz, 1, 1))
+                    & (t_arange < (t_pos + t_len).view(bsz, 1, 1))
+                )
+                t_drop |= cur_t
+
+        f_drop = torch.zeros((bsz, n_freq, 1), device=dev, dtype=torch.bool)
+        max_fw = min(f_hi, max(0, n_freq - self.freq_start_bin))
+        if max_fw > f_lo and self.num_freq_masks > 0:
+            f_arange = torch.arange(n_freq, device=dev, dtype=torch.long).view(1, n_freq, 1)
+            for _ in range(self.num_freq_masks):
+                f_len = torch.randint(f_lo, max_fw + 1, (bsz,), device=dev, dtype=torch.long)
+                f_ok = eligible & (f_len > 0) & ((self.freq_start_bin + f_len) <= n_freq)
+                f_pos_max = (n_freq - f_len).clamp_min(self.freq_start_bin)
+                f_pos_span = (f_pos_max - self.freq_start_bin + 1).clamp_min(1).float()
+                u_f = torch.rand((bsz,), device=dev)
+                f_pos = (self.freq_start_bin + torch.floor(u_f * f_pos_span).long()).minimum(f_pos_max)
+                cur_f = (
+                    f_ok.view(bsz, 1, 1)
+                    & (f_arange >= f_pos.view(bsz, 1, 1))
+                    & (f_arange < (f_pos + f_len).view(bsz, 1, 1))
+                )
+                f_drop |= cur_f
+
+        valid_t = t_arange < t_valid.view(bsz, 1, 1)
+        out = x.masked_fill(t_drop | (f_drop & valid_t), 0.0)
         if mask is not None:
             out = out * mask.to(out.dtype)
         return out
