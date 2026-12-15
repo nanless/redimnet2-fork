@@ -120,14 +120,21 @@ class LOOCentroidStore:
         return (vec / norm).astype(np.float32)
 
 
-def load_excluded_dup_classes(centroid_dir: Optional[Path]) -> Set[int]:
-    if not centroid_dir:
-        return set()
-    f = centroid_dir / "confirmed_duplicate_vb2_classes.json"
-    if not f.exists():
-        return set()
-    data = json.loads(f.read_text(encoding="utf-8"))
-    return {int(x) for x in data.get("excluded_vb2_class_ids", [])}
+def load_excluded_dup_classes(centroid_dir: Optional[Path], index_dir: Optional[Path] = None) -> Set[int]:
+    out: Set[int] = set()
+    candidates = []
+    if index_dir is not None:
+        candidates.append(index_dir / "excluded_dup_classes.json")
+    if centroid_dir is not None:
+        candidates.append(centroid_dir / "confirmed_duplicate_vb2_classes.json")
+        candidates.append(centroid_dir / "excluded_dup_classes.json")
+    for f in candidates:
+        if f.exists():
+            data = json.loads(f.read_text(encoding="utf-8"))
+            for key in ("excluded_class_ids", "excluded_vb2_class_ids"):
+                for x in data.get(key, []):
+                    out.add(int(x))
+    return out
 
 
 class VarLenArrowIndex:

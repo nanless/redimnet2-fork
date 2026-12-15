@@ -112,6 +112,8 @@ def build_expanded_subcenter_weights(
     base_layout: str = "auto",
     base_override_weight: Optional[torch.Tensor] = None,
     base_override_ptn_indices: Optional[Sequence[int]] = None,
+    newclass_speaker_names: Optional[Sequence[str]] = None,
+    center_new_by_corpus: bool = True,
 ) -> torch.Tensor:
     """Zero-shock build of expanded [N_total * sub_k, D] Sub-Center weights for V3.
 
@@ -219,6 +221,24 @@ def build_expanded_subcenter_weights(
         assert torch.isfinite(c_new).all(), "newclass_centroids contains non-finite values"
         norms = c_new.norm(dim=-1)
         assert bool((norms > 1e-6).all()), f"newclass_centroids has zero-norm rows (min={norms.min().item()})"
+        c_new = F.normalize(c_new, dim=-1)
+        if center_new_by_corpus and newclass_speaker_names is not None and len(newclass_speaker_names) == n_new_slots:
+            from collections import defaultdict
+            corp_groups = defaultdict(list)
+            for local_i, spk in enumerate(newclass_speaker_names):
+                corp = spk.split(":")[0] if ":" in spk else spk.split("_")[0]
+                corp_groups[corp].append(local_i)
+            c_centered = c_new.clone()
+            for corp, idxs in corp_groups.items():
+                if len(idxs) >= 16:
+                    idx_g = torch.tensor(idxs, dtype=torch.long, device=device)
+                    sub = c_new[idx_g]
+                    mu = sub.mean(dim=0, keepdim=True)
+                    diff = sub - mu
+                    diff_norm = diff.norm(dim=-1, keepdim=True)
+                    safe = diff_norm > 1e-5
+                    c_centered[idx_g] = torch.where(safe, diff / diff_norm.clamp_min(1e-5), sub)
+            c_new = c_centered
         new_sub = _make_orthogonal_subcenters(c_new, sub_k=sub_k, perturb_std=perturb_std, generator=gen)
         full_w[new_mask] = new_sub
 
@@ -287,6 +307,7 @@ class ChunkedAsymmetricSubCenterSphereFace2(nn.Module):
         lanbuda: float = 0.7,
         init_bias: float = -0.3029,
         chunk_size: int = 32768,
+        excluded_classes: Optional[Sequence[int]] = None,
     ):
         super().__init__()
         self.in_features = in_features
@@ -301,6 +322,14 @@ class ChunkedAsymmetricSubCenterSphereFace2(nn.Module):
         self.weight = nn.Parameter(torch.empty(num_classes * sub_k, in_features))
         nn.init.xavier_uniform_(self.weight)
         self.bias = nn.Parameter(torch.full((1, 1), float(init_bias)))
+        excl_mask = torch.zeros(num_classes, dtype=torch.bool)
+        if excluded_classes:
+            for cid in excluded_classes:
+                ic = int(cid)
+                if 0 <= ic < num_classes:
+                    excl_mask[ic] = True
+        self.register_buffer("excluded_mask", excl_mask, persistent=False)
+        self._has_excluded = bool(excl_mask.any().item())
 
     @staticmethod
     def fun_g(z: torch.Tensor, t: float) -> torch.Tensor:
@@ -361,12 +390,20 @@ class ChunkedAsymmetricSubCenterSphereFace2(nn.Module):
             g_chunk = self.fun_g(cos_chunk.clamp(-1.0, 1.0), self.t)
             neg_logits = s * (g_chunk + m_n) + b_param
             neg_soft = F.softplus(neg_logits)
-            # Zero out target class position if it falls in [c0, c1)
+            # Zero out excluded duplicate classes and target class in [c0, c1)
+            cloned = False
+            if self._has_excluded:
+                excl_c = self.excluded_mask[c0:c1]
+                if excl_c.any():
+                    neg_soft = neg_soft.clone()
+                    cloned = True
+                    neg_soft[:, excl_c] = 0.0
             in_chunk = (labels >= c0) & (labels < c1)
             if in_chunk.any():
                 rows = torch.nonzero(in_chunk, as_tuple=False).squeeze(1)
                 cols = labels[rows] - c0
-                neg_soft = neg_soft.clone()
+                if not cloned:
+                    neg_soft = neg_soft.clone()
                 neg_soft[rows, cols] = 0.0
             loss_neg_acc = loss_neg_acc + neg_soft.sum(dim=1)
 

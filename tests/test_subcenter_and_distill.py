@@ -72,3 +72,51 @@ def test_distill_preserves_qmf_norm_zero_radial_grad():
     assert radial < 1e-4, f"Non-zero radial gradient hurts QMF norm: {radial}"
     # d=4.0s clip receives zero distillation gradient
     assert emb.grad[5].abs().max().item() == 0.0
+
+
+def test_expanded_subcenter_corpus_centering_reduces_cone():
+    from tools.varlen_data.subcenter_warmstart import build_expanded_subcenter_weights
+
+    torch.manual_seed(42)
+    base_w = torch.nn.functional.normalize(torch.randn(10 * 3, 32), dim=-1)
+    # Build 20 new speakers inside a tight cone around mu
+    mu = torch.nn.functional.normalize(torch.ones(1, 32), dim=-1)
+    raw_c = torch.nn.functional.normalize(0.9 * mu + 0.06 * torch.randn(20, 32), dim=-1)
+    c2ptn = list(range(10)) + [-1] * 20
+    names = [f"ELEM_{i:04d}" for i in range(20)]
+
+    w_raw = build_expanded_subcenter_weights(
+        base_proj_weight=base_w, num_ptn_speakers=10, class_to_ptn115_idx=c2ptn,
+        newclass_centroids=raw_c, sub_k=3, perturb_std=0.0, center_new_by_corpus=False,
+    ).view(30, 3, 32)[10:, 0, :]
+    w_cen = build_expanded_subcenter_weights(
+        base_proj_weight=base_w, num_ptn_speakers=10, class_to_ptn115_idx=c2ptn,
+        newclass_centroids=raw_c, sub_k=3, perturb_std=0.0,
+        newclass_speaker_names=names, center_new_by_corpus=True,
+    ).view(30, 3, 32)[10:, 0, :]
+
+    sim_raw = w_raw @ w_raw.T
+    sim_raw.fill_diagonal_(0.0)
+    sim_cen = w_cen @ w_cen.T
+    sim_cen.fill_diagonal_(0.0)
+    assert sim_raw.mean().item() > 0.7
+    assert abs(sim_cen.mean().item()) < 0.15
+
+
+def test_sphereface2_excluded_classes_zero_neg_grad_and_nonpersistent():
+    torch.manual_seed(9)
+    emb = torch.nn.functional.normalize(torch.randn(4, 16), dim=-1).requires_grad_(True)
+    labels = torch.tensor([0, 1, 2, 3])
+    head = ChunkedAsymmetricSubCenterSphereFace2(
+        16, 12, sub_k=3, margin_base=0.25, init_bias=-2.0, chunk_size=5, excluded_classes=[5, 10]
+    )
+    # Non-persistent buffer must NOT appear in state_dict
+    assert set(head.state_dict().keys()) == {"weight", "bias"}
+    # Set excluded classes 5 and 10 identical to emb[0] to prove zero neg-repulsion gradient
+    with torch.no_grad():
+        head.weight[5 * 3 : 5 * 3 + 3] = emb[0].detach()
+        head.weight[10 * 3 : 10 * 3 + 3] = emb[0].detach()
+    _, loss = head(emb, labels)
+    loss.backward()
+    assert head.weight.grad[5 * 3 : 5 * 3 + 3].abs().max().item() == 0.0
+    assert head.weight.grad[10 * 3 : 10 * 3 + 3].abs().max().item() == 0.0

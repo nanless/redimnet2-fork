@@ -16,7 +16,7 @@ export PYTHONPATH="$REPO"
 export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
 
 # Strict preflight: index + newclass_centroids must exist
-for req in "$INDEX_DIR/varlen_index.arrow" "$INDEX_DIR/newclass_centroids.pt"; do
+for req in "$INDEX_DIR/varlen_index.arrow" "$INDEX_DIR/newclass_centroids.pt" "$INDEX_DIR/excluded_dup_classes.json"; do
   if [ ! -f "$req" ]; then
     echo "[PREFLIGHT FAIL] Missing $req" >&2
     exit 1
@@ -54,7 +54,8 @@ exec "$PYTHON" -m torch.distributed.run \
   --peak-lr 0.0005 \
   --min-lr 0.00003 \
   --warmup-steps 800 \
-  --head-lr-mult 10.0 \
+  --head-lr-mult 5.0 \
+  --init-bias -2.0 \
   --lanbuda 0.50 \
   --bias-no-wd \
   --subcenter-perturb 0.02 \

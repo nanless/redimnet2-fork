@@ -22,7 +22,7 @@ import struct
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -441,6 +441,8 @@ def init_model_from_ptn115(
     subcenter_perturb: float = 0.0,
     newclass_centroids_path: Optional[Path] = None,
     enable_spec_aug: bool = False,
+    excluded_classes: Optional[Sequence[int]] = None,
+    init_bias_override: Optional[float] = None,
 ) -> Tuple[CombinedModel, int]:
     with open(ptn_cfg_path, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
@@ -469,7 +471,7 @@ def init_model_from_ptn115(
     use_subcenter = mode in ("e3_distill", "e4_stage3")
     sub_k = 3 if use_subcenter else 1
     margin_base = 0.30 if mode in ("e1_fixed5s", "e4_stage3") else 0.25
-    init_bias = -2.9012 if margin_base >= 0.28 else -1.5000
+    init_bias = float(init_bias_override) if init_bias_override is not None else (-2.9012 if margin_base >= 0.28 else -1.5000)
 
     head = ChunkedAsymmetricSubCenterSphereFace2(
         in_features=192,
@@ -481,6 +483,7 @@ def init_model_from_ptn115(
         lanbuda=float(lanbuda),
         init_bias=init_bias,
         chunk_size=32768,
+        excluded_classes=excluded_classes,
     )
 
     with torch.no_grad():
@@ -509,6 +512,8 @@ def init_model_from_ptn115(
                     seed=20261215,
                     normalize=True,
                     base_layout="ptn115_blocked",
+                    newclass_speaker_names=spk_meta.get("new_class_speakers"),
+                    center_new_by_corpus=True,
                 )
             elif use_subcenter:
                 w_init = build_subcenter_weights_from_ptn115(w_ptn, n_ptn_spks, class_to_ptn)
@@ -573,6 +578,7 @@ def main():
     ap.add_argument("--kd-scale", type=float, default=4.0)
     ap.add_argument("--head-lr-mult", type=float, default=1.0)
     ap.add_argument("--lanbuda", type=float, default=0.7)
+    ap.add_argument("--init-bias", type=float, default=None, help="Optional override for SphereFace2 initial bias")
     ap.add_argument("--bias-no-wd", action="store_true")
     ap.add_argument("--slow-bn-momentum", type=float, default=0.5)
     ap.add_argument("--subcenter-perturb", type=float, default=0.0)
@@ -599,7 +605,7 @@ def main():
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     centroid_dir = args.index_dir / "lm1_loo_centroids"
-    excl_dups = load_excluded_dup_classes(centroid_dir)
+    excl_dups = load_excluded_dup_classes(centroid_dir, index_dir=args.index_dir)
 
     index = VarLenArrowIndex(
         args.index_dir / "varlen_index.arrow",
@@ -635,6 +641,8 @@ def main():
         subcenter_perturb=args.subcenter_perturb,
         newclass_centroids_path=args.newclass_centroids,
         enable_spec_aug=args.enable_spec_aug,
+        excluded_classes=sorted(excl_dups),
+        init_bias_override=args.init_bias,
     )
     model = model.to(device)
 
@@ -653,7 +661,7 @@ def main():
 
     ema_backbone = None
     lm1_teacher = None
-    if args.mode == "e3_distill" and args.lm1_ckpt.exists():
+    if args.mode == "e3_distill" and args.kd_scale > 0.0 and args.lm1_ckpt.exists():
         lm1_teacher = load_frozen_backbone(args.ptn_cfg, args.lm1_ckpt, device)
     elif args.mode == "e4_stage3":
         ema_backbone = copy.deepcopy(model.backbone).eval()
