@@ -371,7 +371,7 @@ def _load_and_convert_public_table(
             dropped_short += 1
             continue
 
-        genre = str(d.get("genre_or_env", [""] * n)[i] or "").strip().lower()
+        genre = str((d["genre_or_env"][i] if "genre_or_env" in d else "") or "").strip().lower()
         if corpus == "cnceleb1_dev" and genre == "singing":
             tier = TIER_B
             sub_tier = SUB_B2
@@ -381,7 +381,7 @@ def _load_and_convert_public_table(
             sub_tier = SUB_S
             spk_trainable[spk] += 1
 
-        age_group = str(d.get("age_group", [""] * n)[i] or "")
+        age_group = str((d["age_group"][i] if "age_group" in d else "") or "")
         dom_id = classify_public_domain_id(corpus, age_group)
         row_meta.append((i, tier, sub_tier, a_s, a_e, bmask, dom_id))
 
@@ -422,7 +422,7 @@ def _load_and_convert_public_table(
         cols["snr_db"].append(20.0)
         cols["mect_cos"].append(-1.0)
         cols["clip_sim"].append(-1.0)
-        cols["iso_lang"].append(str(d.get("iso_lang", [""] * n)[i] or ""))
+        cols["iso_lang"].append(str((d["iso_lang"][i] if "iso_lang" in d else "") or ""))
         # VAD spans are in post-trim coordinates (for needs_vad_trim=True, dataset slices [active_start_ms, active_end_ms] first)
         cols["vad_starts_ms"].append([0])
         cols["vad_ends_ms"].append([min(0xFFFFFFFF, max(0, eff_ms))])
@@ -538,14 +538,14 @@ def _load_and_convert_elementary_table(
         if forbidden_spks and spk in forbidden_spks:
             raise ValueError(f"Speaker ID collision for elementary student: {spk!r}")
 
-        dur_s = float(d.get("audio_duration_sec", [0.0] * n)[i] or 0.0)
+        dur_s = float((d["audio_duration_sec"][i] if "audio_duration_sec" in d else 0.0) or 0.0)
         dur_ms = min(0xFFFFFFFF, max(0, int(round(dur_s * 1000.0))))
         if dur_ms < 250:
             dropped_invalid += 1
             continue
 
         vad_s_ms, vad_e_ms = _parse_vad_intervals_ms(
-            d.get("vad_intervals_json", [None] * n)[i],
+            (d["vad_intervals_json"][i] if "vad_intervals_json" in d else None),
             dur_ms=dur_ms,
         )
         if not vad_s_ms:
@@ -576,10 +576,10 @@ def _load_and_convert_elementary_table(
     for i, spk, tier_u8, sub_u8, dur_ms, vad_s_ms, vad_e_ms, bmask in row_meta:
         if spk not in keep_spk_set:
             continue
-        rk = str(d.get("student_lesson_key", [""] * n)[i] or d.get("lesson_id", [""] * n)[i] or "")
-        track = str(d.get("track", ["yw"] * n)[i] or "yw").lower()
+        rk = str((d["student_lesson_key"][i] if "student_lesson_key" in d else "") or (d["lesson_id"][i] if "lesson_id" in d else "") or "")
+        track = str((d["track"][i] if "track" in d else "yw") or "yw").lower()
         iso_lang = "en" if track == "yy" else "zh"
-        sr = int(d.get("samplerate", [16000] * n)[i] or 16000)
+        sr = int((d["samplerate"][i] if "samplerate" in d else 16000) or 16000)
 
         def _safe_float(col_name: str, default: float) -> float:
             if col_name not in d:
