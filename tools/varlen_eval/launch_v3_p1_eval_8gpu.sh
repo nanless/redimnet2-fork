@@ -41,4 +41,19 @@ MASTER_ADDR="${MLP_WORKER_0_HOST:-${MASTER_ADDR:-127.0.0.1}}"
 MASTER_PORT="${MLP_WORKER_0_PORT:-${MASTER_PORT:-29537}}"
 
 cd "$REPO"
-exec "$PYTHON" -m torch.distributed.run   --nnodes="$NNODES"   --node_rank="$NODE_RANK"   --nproc_per_node="$NPROC"   --master_addr="$MASTER_ADDR"   --master_port="$MASTER_PORT"   "$REPO/tools/varlen_eval/run_e0_four_tier_eval.py"   --out-dir "$OUT_DIR"   --ledger-path "$LEDGER"   "${CKPT_ARGS[@]}"
+EXTRA_ARGS=()
+if [ -n "${CALIBRATOR:-}" ]; then
+  EXTRA_ARGS+=(--calibrator "$CALIBRATOR")
+fi
+
+exec "$PYTHON" -m torch.distributed.run \
+  --nnodes="$NNODES" \
+  --node_rank="$NODE_RANK" \
+  --nproc_per_node="$NPROC" \
+  --master_addr="$MASTER_ADDR" \
+  --master_port="$MASTER_PORT" \
+  "$REPO/tools/varlen_eval/run_e0_four_tier_eval.py" \
+  --out-dir "$OUT_DIR" \
+  --ledger-path "$LEDGER" \
+  "${EXTRA_ARGS[@]}" \
+  "${CKPT_ARGS[@]}"
