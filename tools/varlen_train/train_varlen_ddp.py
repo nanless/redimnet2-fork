@@ -783,7 +783,7 @@ def main():
 
                 # Compute online Anchor 1 embeddings for the 35% decoupled / single-rec fallback items
                 a1_teacher = lm1_teacher if args.mode == "e3_distill" else ema_backbone
-                if need_distill and a1_teacher is not None and (a1_len > 0).any():
+                if need_distill and args.kd_scale > 0.0 and a1_teacher is not None and (a1_len > 0).any():
                     need_a1 = a1_len > 0
                     max_l1 = int(a1_len[need_a1].max().item())
                     a1_w_gpu = a1_wav[need_a1, :max_l1].to(device, non_blocking=True)
@@ -819,7 +819,7 @@ def main():
                         use_bf16=(device.type == "cuda"),
                     )
                     with torch.amp.autocast(device_type=device.type, enabled=False):
-                        if need_distill and has_anc.any():
+                        if need_distill and args.kd_scale > 0.0 and has_anc.any():
                             loss_kd = dual_anchor_and_relational_distill_loss(
                                 emb.float(),
                                 anc_emb.float(),
