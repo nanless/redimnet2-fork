@@ -10,15 +10,33 @@
 
 ## 1. 仓库
 
-- 完整 HEAD：`d82a23cb71afd53a696597b239940990f68bd20c`
+- 完整 HEAD：`587da37daacedf4a07a133d64e3d4eba38bce93d`
 - 当前分支：`main`
-- 顶端提交：`d82a23c 2026-11-09 09:10:03 +0000 标注归集验收：四代结果全部迁到共享盘、源目录已删、去重索引为唯一权威`
-- 未提交改动：3 项（`git status --porcelain | wc -l`；若本文件刚被改，会把自己算进去）
+- 顶端提交：`587da37 2026-12-16 12:55:16 +0000 eval: add 8xA800 full upgraded 5-tier VarLen launcher for official_b6_lm baseline`
+- 未提交改动：59 项（`git status --porcelain | wc -l`；若本文件刚被改，会把自己算进去）
 
 ```
- M tools/annotation_dashboard_server.py
- M tools/annotation_progress.py
- M tools/gen_status.py
+D  .agents/skills/redimnet2-reproduction-ops/SKILL.md
+D  .agents/skills/redimnet2-reproduction-ops/agents/openai.yaml
+D  .agents/skills/redimnet2-reproduction-ops/references/20261021-audit-baseline.md
+D  .agents/skills/redimnet2-reproduction-ops/references/annotation-freeze-and-submission.md
+D  .agents/skills/redimnet2-reproduction-ops/references/annotation-production-20261109.md
+D  .agents/skills/redimnet2-reproduction-ops/references/asr-speed-and-continuation.md
+D  .agents/skills/redimnet2-reproduction-ops/references/boundary-selection-comparison-20261024.md
+D  .agents/skills/redimnet2-reproduction-ops/references/character-boundary-research.md
+D  .agents/skills/redimnet2-reproduction-ops/references/complete-word-experiments.md
+D  .agents/skills/redimnet2-reproduction-ops/references/comprehensive-audit-20261025.md
+D  .agents/skills/redimnet2-reproduction-ops/references/duration-finetuning.md
+D  .agents/skills/redimnet2-reproduction-ops/references/evaluation-six-column-20261108.md
+D  .agents/skills/redimnet2-reproduction-ops/references/flac-seek-regressions.md
+D  .agents/skills/redimnet2-reproduction-ops/references/full-open-labeling-20261024.md
+D  .agents/skills/redimnet2-reproduction-ops/references/lm-launch-20261106.md
+D  .agents/skills/redimnet2-reproduction-ops/references/model-storage-20261023.md
+D  .agents/skills/redimnet2-reproduction-ops/references/monitoring-and-checkpoints.md
+D  .agents/skills/redimnet2-reproduction-ops/references/multicase-boundary-audit.md
+D  .agents/skills/redimnet2-reproduction-ops/references/open-annotation.md
+D  .agents/skills/redimnet2-reproduction-ops/references/production-sidecar-20261024.md
+... 其余 39 项省略
 ```
 
 复核：`git rev-parse HEAD`、`git log -1 --format='%h %ad %s'`、`git status --porcelain | wc -l`
@@ -74,9 +92,9 @@ sha256 只给前 16 位，够 diff；要完整值用下面第 6 节的命令。
 
 | 代次 | 交接目录 | 任务号（取文件名） | 状态 / 失败原因一句话 | 侧车条数 |
 |---|---|---|---|---|
+| v3 | `handoff-v4r2-20261108-v3` | `t-20261108000732-jrrg2` | 无本地留档（run 目录为空） | — |
 | v4 | `handoff-v4r2-20261108-v4` | `t-20261108005758-s9w6f` | `gpu_common.Refused: worker initialization or CUDA allocation phase timed out`（resources-attempt1/failure.json） | 0 |
 | v5 | `handoff-v4r2-20261108-v5` | `t-20261108141622-9fkcm` | 无本地留档（run 目录为空） | — |
-| v6 | `handoff-v4r2-20261108-v6` | `t-20261108144507-mrvsh` | `KeyboardInterrupt: parent terminated`（resources-attempt1/failure.json） | 有侧车（不逐个数） |
 
 复核：`ls /root/group-shared/voiceprint/open_annotation/redimnet2-silver-*/handoff-*`（新基址）；旧代次用 `ls /root/dsh-workspaces-mac/02_实验与标注_ReDimNet2/redimnet2/open-annotation-ultra-*/handoff-*`（历史路径）；`find <run> -path '*labels*' -type f | wc -l`；`cat <run>/resources-attempt1/failure.json`
 

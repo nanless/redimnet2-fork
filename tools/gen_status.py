@@ -590,8 +590,8 @@ DATED = re.compile(r"20\d{2}-\d{2}-\d{2}|\d{1,2}\s*月\s*\d{1,2}\s*日|\b\d{2}-\
 DATED_FILE = re.compile(r"-\d{8}\.md$")
 # lint 默认只扫"入口/正文"文档：docs 顶层 + 各技能 SKILL.md。
 # 技能 references/ 是带日期的记录与长文存档，不在默认管辖内（要扫就加 --lint-all）。
-SCAN_GLOBS = ["docs/*.md", ".agents/skills/*/SKILL.md"]
-SCAN_GLOBS_ALL = ["docs/*.md", ".agents/skills/**/*.md"]
+SCAN_GLOBS = ["docs/*.md"]
+SCAN_GLOBS_ALL = ["docs/*.md"]
 # 文件级豁免：某篇整篇都在"引用旧说法"时用，声明后 lint 会把它列出来让人审
 FILE_ALLOW = re.compile(r"<!--\s*lint-allow[:：]\s*([^>]*?)\s*-->")
 

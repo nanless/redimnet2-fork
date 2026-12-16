@@ -31,7 +31,7 @@ grep -rn "/root/codex_artifacts" --include='*.py' tools/ | head
 
 # 2) 指导性文档里，旧落点只允许出现在标了“历史路径”或 storage-policy-allow 的行
 grep -rn -e "/root/experiments" -e "/root/codex_artifacts" -e "/root/annotations" \
-  AGENTS.md docs .agents/skills | grep -v -e "历史路径" -e "storage-policy-allow" | head
+  AGENTS.md docs | grep -v -e "历史路径" -e "storage-policy-allow" | head
 ```
 
 第 2 条会把本节自己的规则原文也列出来（规则要写清禁止的目录名，绕不开），这类命中不用处理；剩下只看历史记录之外的新命中。确实要留旧路径的运行中写法，在 Markdown 行尾加 `<!-- storage-policy-allow: 原因 -->`，在 shell 脚本里加 `# storage-policy-allow`。
@@ -305,7 +305,17 @@ checkpoints/reports/
 
 ---
 
-## 9. 阶段现状与执行门（2026-11-09 核对，动手前先读）
+## 9. 阶段现状与执行门（2026-12-16 增量更新；9.1–9.4 保留 2026-11-09 历史记录）
+
+### 9.0 2026-12-16 变长 V3.1/V3.2 双冠军完赛与发布（现行主线）
+
+- **上游标注与六域索引**：三训练域开源标注已于 2026-12-13 由 `audio-captioner-studio` 完赛 232/232 片（取代 2026-11-09 停止的仓库内 v6 标注线）；六域统一变长索引 `/root/group-shared/voiceprint/artifacts/redimnet2/varlen_v3_index/` 含 `13,817,977` 行 / `154,279` 活跃说话人（`excluded_dup_classes.json` 登记 `1,169` 重复类，训练期 `compute_dead_class_ids` 屏蔽 `10,984` 死/重复类；50,000 条教室 RIR 镜像至 `/root/group-shared/voiceprint/data/rirs_monaural_16k_all_distances_20250527/`）。
+- **三阶段 16×A800 训练与双冠军发布**：V3.1 Stage-2（`t-20261216004345-tpxvn`）→ Stage-3（`t-20261216115228-wmvvq`）→ V3.2 Adult+Child High-Margin LM（`t-20261216144329-rjhv8`）全部完成。权威清单 `/root/group-shared/voiceprint/experiments/redimnet2/CHAMPION_MANIFEST.json`（v2）与发布目录 `/root/group-shared/voiceprint/models/a800_2gpus/redimnet2_varlen_v32/` 已落盘两份冠军（全能主冠军 `v32_soup_55_30_e1_15_s2`、中文课堂与 3DSpk 专精 `v32_ep3`）的 `.pt`、7 档 `.waveform.onnx`（`min_cos >= 0.9999998`）、A800 TRT FP32 `.plan`（4 门全过 `min_cos=1.0`）及零泄漏 2,400 条均衡 AS-Norm `.npz`。完整数字与协议见 `docs/23-变长V32训练评测与发布总账.md`。
+- **硬护栏与未验证项**：**严禁运行 `tools/varlen_train/bn_recalibrate.py`**（实测 `50kids Full` 恶化 `+8.01 pp`）；A800 TRT FP32 通过不替代真机 **L4 TRT FP16 回归**（尚未执行）；两个历史独立工作树 `/root/code/github_repos/redimnet2-duration-finetune-20261023` 与 `/root/code/github_repos/redimnet2-fork-skill-maintenance-20261028-v1` 已于 2026-12-16 经授权永久删除，`/root/code/github_repos/redimnet2-fork` 为唯一现存仓库。
+
+---
+
+### 以下 9.1–9.4 为 2026-11-09 历史记录（PTN/LM 与早期仓库内标注）
 
 第 3—6 节讲“数据在哪、配方怎么写”，这一节讲“现在到哪一步了、再往前走要验过什么”。凡“当前”“运行中”“尚未完成”“可以直接启动”这类状态说法，以本节为准；带日期的历史观测仍按原时刻理解，不改写历史。
 
@@ -437,7 +447,7 @@ exec /bin/bash <包根>/runtime/lm_launch.sh'
 - 本仓库自己的新增提交使用作者与提交者 `nanless <francis7999@outlook.com>`，通过仓库本地 Git 配置设置，不改其他仓库的全局身份。用户要求提交时，提交标题与正文用详细中文，说明问题、修改、验证结果和尚未完成的工作。
 - 用户于2026年10月27日明确要求所有任务名以 `zhounan_` 开头。生成或填写火山平台任务名称时按这个前缀来；名称前缀不替代优先级6、唯一任务查询和实际运行验收。已有任务若支持名称编辑，可在保留任务ID和运行配置的情况下原地添加前缀。报告保留提交时的历史名称并记录后续改名；平台生成的 task ID、worker ID、进程名或冻结文件路径不加这个前缀。
 - 本项目持续维护的代码、脚本、配置示例、测试和说明进入本仓库：实验目录只保存只读证据和部署副本，现行实现只留在仓库里，这样部署记录才对得上 Git 提交。部署时记录 Git 提交、文件摘要、配置与外部输入；修改源码后另建版本，改旧冻结清单冒充同版本会让人以为跑的是旧代码。
-- 项目技能的维护源是 `.agents/skills/redimnet2-reproduction-ops/`。已安装技能只作为同步副本：先改仓库源、检查引用，再由维护者同步安装并保留同步摘要。真实业务样本名单、标注原件、完整日志、模型或凭据不进公开技能。
+- 自 2026-12-15 起，项目技能 `redimnet2-reproduction-ops` 的唯一权威维护源（SSOT）收敛至 Mac `~/.codex/skills/redimnet2-reproduction-ops`（单向同步至 A800 `/root/.codex/skills/redimnet2-reproduction-ops`），原仓库内陈旧的 `.agents/skills/` 副本已于 2026-12-16 清理去重，统一使用全局技能目录。真实业务样本名单、标注原件、完整日志、模型或凭据不进公开技能。
 - 新产物按顶部《大数据落点硬规则》落盘：实验产物进 `experiments/redimnet2/`，工具产物、准入材料、账本与评测进 `artifacts/redimnet2/`，开源标注侧车进 `open_annotation/redimnet2-silver-<日期>/`；`/root` 只放代码仓库和临时日志，旧根里的数据只读引用并标“历史路径”。
 - 训练、标注与评测分别记录验收。CPU 合成测试通过不能写成新仓库版本已通过 GPU；自动候选边界不能自动转成训练或正式评测的可用标签。维护代码入库也不要求重启、迁移或改写正在运行的任务。
 - 需要写长篇中文说明时，写进仓库文档（如 `docs/`、`checkpoints/reports/`、本文）；只在对话里丢一堆口号式结论，过几天就没人找得到依据。
@@ -452,7 +462,8 @@ exec /bin/bash <包根>/runtime/lm_launch.sh'
 | `docs/16-实验维护与验收边界.md` | 三条实验线的维护入口、恢复与发布的验收边界（第 9 节的详细版） |
 | `docs/17-脚本与入口总表.md` | 全部入口的真实参数、输入输出和风险 |
 | `docs/18-文档索引与状态.md` | 防漂规矩、逐篇可信度、不能照做的说法 |
-| `docs/19-今日工作与后续入口.md` | 2026-11-08/09 做了什么、现在什么在跑、下周盯什么、出问题先看哪里 |
+| `docs/23-变长V32训练评测与发布总账.md` | **现行主线**：2026-12-16 变长 V3.1/V3.2 六域索引、16×A800 训练、五层与 `Elem-CrossLesson-v1` 评测、双冠军与发布产物 |
+| `docs/19-今日工作与后续入口.md` | 2026-11-08/09 历史工作记录与第 6 节存储规范（现行硬规定） |
 | `docs/STATUS.md` | 会漂的状态：HEAD、权限位、pytest 摘要、产物 sha（生成器见 `tools/gen_status.py`，不手改） |
 | `docs/ANNOTATION-PROGRESS.md` | 标注本轮完成量、折算总进度、速率与预计（`tools/annotation_progress.py` 生成，不手改） |
 | `docs/README.md` | 中文导读总入口 |
