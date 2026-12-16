@@ -10,33 +10,24 @@
 
 ## 1. 仓库
 
-- 完整 HEAD：`587da37daacedf4a07a133d64e3d4eba38bce93d`
+- 完整 HEAD：`89f77e6ad7bcf380d45fc83d68841fc889bcb070`
 - 当前分支：`main`
-- 顶端提交：`587da37 2026-12-16 12:55:16 +0000 eval: add 8xA800 full upgraded 5-tier VarLen launcher for official_b6_lm baseline`
-- 未提交改动：59 项（`git status --porcelain | wc -l`；若本文件刚被改，会把自己算进去）
+- 顶端提交：`89f77e6 2026-12-16 16:56:01 +0000 docs: sync V3.1/V3.2 release ledger, retire deleted worktree refs, and remove stale repo-local .agents/skills duplicates`
+- 未提交改动：12 项（`git status --porcelain | wc -l`；若本文件刚被改，会把自己算进去）
 
 ```
-D  .agents/skills/redimnet2-reproduction-ops/SKILL.md
-D  .agents/skills/redimnet2-reproduction-ops/agents/openai.yaml
-D  .agents/skills/redimnet2-reproduction-ops/references/20261021-audit-baseline.md
-D  .agents/skills/redimnet2-reproduction-ops/references/annotation-freeze-and-submission.md
-D  .agents/skills/redimnet2-reproduction-ops/references/annotation-production-20261109.md
-D  .agents/skills/redimnet2-reproduction-ops/references/asr-speed-and-continuation.md
-D  .agents/skills/redimnet2-reproduction-ops/references/boundary-selection-comparison-20261024.md
-D  .agents/skills/redimnet2-reproduction-ops/references/character-boundary-research.md
-D  .agents/skills/redimnet2-reproduction-ops/references/complete-word-experiments.md
-D  .agents/skills/redimnet2-reproduction-ops/references/comprehensive-audit-20261025.md
-D  .agents/skills/redimnet2-reproduction-ops/references/duration-finetuning.md
-D  .agents/skills/redimnet2-reproduction-ops/references/evaluation-six-column-20261108.md
-D  .agents/skills/redimnet2-reproduction-ops/references/flac-seek-regressions.md
-D  .agents/skills/redimnet2-reproduction-ops/references/full-open-labeling-20261024.md
-D  .agents/skills/redimnet2-reproduction-ops/references/lm-launch-20261106.md
-D  .agents/skills/redimnet2-reproduction-ops/references/model-storage-20261023.md
-D  .agents/skills/redimnet2-reproduction-ops/references/monitoring-and-checkpoints.md
-D  .agents/skills/redimnet2-reproduction-ops/references/multicase-boundary-audit.md
-D  .agents/skills/redimnet2-reproduction-ops/references/open-annotation.md
-D  .agents/skills/redimnet2-reproduction-ops/references/production-sidecar-20261024.md
-... 其余 39 项省略
+ M AGENTS.md
+ M docs/09-VAD标注与RTTM.md
+ M docs/10-云端八卡训练.md
+ M docs/15-三语料B6八卡短测与正式训练记录.md
+ M docs/18-文档索引与状态.md
+ M docs/23-变长V32训练评测与发布总账.md
+ M docs/ANNOTATION-PROGRESS.md
+ M docs/reviews/2026-10-25-全仓检查与修复报告.md
+ M docs/reviews/2026-10-25-晚间云端只读核验.md
+ M docs/reviews/2026-10-26-全仓二次审查与任务故障核验.md
+ M docs/reviews/2026-10-27-文档与技能同步记录.md
+ M tools/open_annotation/native_transformers_batch.py
 ```
 
 复核：`git rev-parse HEAD`、`git log -1 --format='%h %ad %s'`、`git status --porcelain | wc -l`
