@@ -62,13 +62,13 @@ exec "$PYTHON" -m torch.distributed.run \
   --warmup-steps 200 \
   --head-lr-mult 2.0 \
   --lanbuda 0.50 \
-  --init-bias -3.50 \
+  --init-bias -3.65 \
   --bias-no-wd \
   --spk-temp-alpha 0.75 \
   --stage3-long-weight 0.67 \
   --bucket-scale 0.85 \
   --enable-v3-augs \
-  --domain-ratios 0.13,0.36,0.09,0.13,0.21,0.08 \
+  --domain-ratios 0.15,0.38,0.12,0.10,0.18,0.07 \
   --save-state-every 500 \
   --out-dir "$OUT_DIR" \
   "${RESUME_ARGS[@]}" \
