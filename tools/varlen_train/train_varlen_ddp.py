@@ -478,6 +478,7 @@ def init_model_from_ptn115(
     enable_spec_aug: bool = False,
     excluded_classes: Optional[Sequence[int]] = None,
     init_bias_override: Optional[float] = None,
+    margin_base_override: Optional[float] = None,
     center_gamma: float = 0.50,
     head_target_norm: Optional[float] = None,
     new_subcenter_perturb: Optional[float] = None,
@@ -508,7 +509,7 @@ def init_model_from_ptn115(
 
     use_subcenter = mode in ("e3_distill", "e4_stage3")
     sub_k = 3 if use_subcenter else 1
-    margin_base = 0.30 if mode in ("e1_fixed5s", "e4_stage3") else 0.25
+    margin_base = float(margin_base_override) if margin_base_override is not None else (0.30 if mode in ("e1_fixed5s", "e4_stage3") else 0.25)
     init_bias = float(init_bias_override) if init_bias_override is not None else (-2.9012 if margin_base >= 0.28 else -1.5000)
 
     head = ChunkedAsymmetricSubCenterSphereFace2(
@@ -636,6 +637,7 @@ def main():
     ap.add_argument("--new-subcenter-perturb", type=float, default=0.15, help="Orthogonal K=3 perturbation std for new classes (leaving PTN base untouched when --subcenter-perturb=0)")
     ap.add_argument("--lanbuda", type=float, default=0.7)
     ap.add_argument("--init-bias", type=float, default=None, help="Optional override for SphereFace2 initial bias")
+    ap.add_argument("--margin-base", type=float, default=None, help="Optional override for SphereFace2 margin_base (default 0.30 for e1/e4, 0.25 for e2/e3)")
     ap.add_argument("--bias-no-wd", action="store_true")
     ap.add_argument("--slow-bn-momentum", type=float, default=0.5)
     ap.add_argument("--no-bn-freeze", action="store_true", help="In e4_stage3 ep>=2, use slow BN momentum (0.15) instead of hard BN eval() freeze")
@@ -721,6 +723,7 @@ def main():
         enable_spec_aug=args.enable_spec_aug,
         excluded_classes=head_excluded_classes,
         init_bias_override=args.init_bias,
+        margin_base_override=args.margin_base,
         center_gamma=args.center_gamma,
         head_target_norm=(args.head_target_norm if args.head_target_norm > 0.0 else None),
         new_subcenter_perturb=args.new_subcenter_perturb,
