@@ -1,22 +1,31 @@
-"""Zero-copy Arrow mmap dataset & Paired-Duration 9-Bucket Sampler for E1-E4 training.
+"""Zero-copy Arrow mmap dataset & Paired-Duration 9-Bucket Sampler for E1-E4/V4 training.
 
 Key properties:
   - Opens varlen_index.arrow via pa.memory_map() (zero-copy across DataLoader workers).
-  - Applies corpus reweighting (55% VB2 / 25% Vox2 / 20% CNC2), per-speaker epoch cap (350),
-    and confirmed cross-corpus duplicate exclusion (from LM-1 centroid report if present).
-  - Supports:
-      * mode="fixed5s"       (E1: debiased cleaned data + 55/25/20 reweight, 5s fixed crop)
-      * mode="varlen"        (E2: multi-granularity 1-N word + VAD + long, 9-bucket paired steps)
-      * mode="varlen_distill"(E3/E4: + O(1) LOO cross-recording centroid lookup for Anchor 2)
+  - Applies corpus reweighting, per-speaker epoch cap (350), temperature smoothing,
+    and confirmed cross-corpus duplicate exclusion.
+  - V4 red-team fixes:
+      * A-P0-4: _get_vad_spans uses <=32-sample tolerance (instead of exact equality) and
+        also runs _trim_active_span when needs_vad_trim=True so BAAI/Samromur/CNC1/KeSpeech
+        do not silently skip leading/trailing silence trimming.
+      * A-P0-4: When all 5 short-waveform gate attempts fail, retries up to 2 alternate
+        utterances from the same speaker; if still failing, sets sample_weight=0.0.
+      * A-P1-2: Explicit configurable sub-corpus sampling quotas inside Domain 3
+        (public_child: Korean <=15%, Samromur <=25%, CN+EN child >=60%) and Domain 4
+        (public_cn_multi: balanced across 3DSpeaker/KeSpeech/CN-Celeb1/SeniorTalk/TidyVoiceX),
+        plus long-bucket (b7/b8) domain caps to prevent thin-speaker memorization.
+      * A-P1-3: Prefers non-double-tight word islands (word_flags != 3) when available.
+      * A-P2-1: Downweights unverified single-recording SUB_B1 (sub_tier=31) to 0.50 and
+        skips redundant additive noise when clip SNR/BGM metadata already indicates heavy noise.
   - Sequential single-open sf.read() of parent audio -> RAM slicing (eliminates FLAC seek failures).
 """
 
 from __future__ import annotations
 
+import inspect
 import json
 import math
 import random
-from collections import defaultdict
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
 
@@ -59,14 +68,58 @@ LONG_BUCKET_WEIGHTS = (0.24, 0.28, 0.24, 0.14, 0.10)
 # Domain stratification defaults:
 # V2 (3 domains): 0=vox2, 1=vb2, 2=cnc2
 DEFAULT_V2_DOMAIN_RATIOS: Tuple[float, ...] = (0.25, 0.55, 0.20)
-# V3 (6 domains): 0=vox2, 1=vb2, 2=cnc2, 3=public_child, 4=public_cn_multi, 5=elementary_c1
+# V3/V4 (6 domains): 0=vox2, 1=vb2, 2=cnc2, 3=public_child, 4=public_cn_multi, 5=elementary_c1
 DEFAULT_V3_DOMAIN_RATIOS: Tuple[float, ...] = (0.15, 0.30, 0.12, 0.18, 0.15, 0.10)
+
+# A-P1-2: Explicit sub-corpus sampling quotas inside Domain 3 (public_child) and Domain 4 (public_cn_multi).
+# dataset_id mapping (build_v3_unified_index.py):
+#   Domain 3 (public_child):
+#     10 = baai_child_mandarin (CN child)  -> 30%
+#     11 = king_asr_en_kid     (EN child)  -> 26%
+#     12 = speechocean762      (EN child)  ->  6%   [CN+EN children = 62% >= 60%]
+#     13 = child207m_korean    (KO MTFAA)  -> 14%   [<= 15%]
+#     14 = samromur_children   (IS child)  -> 24%   [<= 25%]
+#   Domain 4 (public_cn_multi):
+#     15 = 3dspeaker                       -> 26%
+#     16 = kespeech                        -> 26%
+#     17 = cnceleb1_dev                    -> 22%
+#     18 = tidyvoicex_train                -> 12%
+#     19 = seniortalk                      -> 13%
+#     12 = speechocean762 (adult)          ->  1%
+DEFAULT_V4_SUBCORPUS_QUOTAS: Dict[int, Dict[int, float]] = {
+    3: {10: 0.30, 11: 0.26, 12: 0.06, 13: 0.14, 14: 0.24},
+    4: {15: 0.26, 16: 0.26, 17: 0.22, 18: 0.12, 19: 0.13, 12: 0.01},
+}
+
+# A-P1-2: Cap thin-speaker short-utterance domains in long buckets b7 (6-8s) & b8 (8-10s)
+# to avoid 778-speaker (Dom 3) / 877-speaker (Dom 5) memorization.
+DEFAULT_LONG_BUCKET_DOMAIN_CAPS: Dict[int, Dict[int, float]] = {
+    7: {3: 0.06, 5: 0.05},
+    8: {3: 0.04, 5: 0.04},
+}
 
 
 def _hash_rec_key(class_id: int, rec_key: str) -> np.uint64:
     import hashlib
     h = hashlib.blake2b(f"{class_id}|{rec_key}".encode("utf-8"), digest_size=8).digest()
     return np.frombuffer(h, dtype=np.uint64)[0]
+
+
+def _allocate_counts(total: int, weights: Sequence[Tuple[int, float]]) -> List[Tuple[int, int]]:
+    """Largest-remainder integer allocation summing to `total`."""
+    if total <= 0 or not weights:
+        return []
+    tot_w = sum(max(0.0, float(w)) for _, w in weights)
+    if tot_w <= 0.0:
+        return []
+    raw = [(k, total * max(0.0, float(w)) / tot_w) for k, w in weights]
+    floors = [(k, int(math.floor(v)), v - math.floor(v)) for k, v in raw]
+    rem = total - sum(c for _, c, _ in floors)
+    order = sorted(range(len(floors)), key=lambda i: floors[i][2], reverse=True)
+    counts = [c for _, c, _ in floors]
+    for i in range(rem):
+        counts[order[i % len(order)]] += 1
+    return [(floors[i][0], counts[i]) for i in range(len(floors)) if counts[i] > 0]
 
 
 class LOOCentroidStore:
@@ -120,14 +173,24 @@ class LOOCentroidStore:
         return (vec / norm).astype(np.float32)
 
 
-def load_excluded_dup_classes(centroid_dir: Optional[Path], index_dir: Optional[Path] = None) -> Set[int]:
+def load_excluded_dup_classes(
+    centroid_dir: Optional[Path],
+    index_dir: Optional[Path] = None,
+    extra_dirs: Optional[Sequence[Optional[Path]]] = None,
+) -> Set[int]:
     out: Set[int] = set()
     candidates = []
     if index_dir is not None:
+        candidates.append(index_dir / "excluded_dup_classes_v4.json")
         candidates.append(index_dir / "excluded_dup_classes.json")
     if centroid_dir is not None:
         candidates.append(centroid_dir / "confirmed_duplicate_vb2_classes.json")
         candidates.append(centroid_dir / "excluded_dup_classes.json")
+    for d in (extra_dirs or []):
+        if d is not None:
+            dp = Path(d)
+            candidates.append(dp / "excluded_dup_classes_v4.json")
+            candidates.append(dp / "excluded_dup_classes_v4_v32space.json")
     for f in candidates:
         if f.exists():
             data = json.loads(f.read_text(encoding="utf-8"))
@@ -146,6 +209,9 @@ class VarLenArrowIndex:
         excluded_classes: Optional[Set[int]] = None,
         allow_singing_b2: bool = False,
         allow_gray_b3: bool = False,
+        excluded_rows: Optional[Sequence[int]] = None,
+        v4_clean_dir: Optional[Path] = None,
+        v4_prep_dir: Optional[Path] = None,
     ):
         self.arrow_path = arrow_path
         self._mmap = pa.memory_map(str(arrow_path), "r")
@@ -164,6 +230,11 @@ class VarLenArrowIndex:
         self.sub_tier = self.table["sub_tier"].to_numpy(zero_copy_only=False)
         self.dur_ms = self.table["dur_ms"].to_numpy(zero_copy_only=False)
         self.rms_db = self.table["rms_db"].to_numpy(zero_copy_only=False)
+        self.snr_db = (
+            self.table["snr_db"].to_numpy(zero_copy_only=False)
+            if "snr_db" in col_names
+            else None
+        )
         self.bucket_mask = self.table["bucket_mask"].to_numpy(zero_copy_only=False)
         self.num_channels = (
             self.table["num_channels"].to_numpy(zero_copy_only=False)
@@ -192,7 +263,7 @@ class VarLenArrowIndex:
         )
         self.has_v3_domains = bool(self.n_rows > 0 and int(self.domain_id.max()) >= 3)
 
-        # Build valid row indices per dataset (0=vox2, 1=vb2, 2=cnc2)
+        # Build valid row mask
         excl = excluded_classes or set()
         valid = np.ones(self.n_rows, dtype=bool)
         if not allow_singing_b2:
@@ -202,11 +273,160 @@ class VarLenArrowIndex:
         if excl:
             excl_arr = np.fromiter(excl, dtype=self.class_id.dtype)
             valid &= ~np.isin(self.class_id, excl_arr)
+        if excluded_rows is not None and len(excluded_rows) > 0:
+            ex_r = np.asarray(list(excluded_rows), dtype=np.int64)
+            ex_r = ex_r[(ex_r >= 0) & (ex_r < self.n_rows)]
+            if ex_r.size > 0:
+                valid[ex_r] = False
+
+        # V4 clean metadata overlays (zero audio/Arrow duplication)
+        self.no_word_island_mask: Optional[np.ndarray] = None
+        self.vad_override_ms: Dict[int, Tuple[List[int], List[int]]] = {}
+        self.dom34_vad_pos: Optional[np.ndarray] = None
+        self.dom34_vad_s_col = None
+        self.dom34_vad_e_col = None
+        self.v4_overlay_stats: Dict[str, int] = {}
+
+        if v4_clean_dir is not None:
+            cdir = Path(v4_clean_dir)
+            dup_npy = cdir / "dup_pcm_excluded_rows_v4.npy"
+            if dup_npy.exists():
+                dr = np.load(dup_npy).astype(np.int64)
+                dr = dr[(dr >= 0) & (dr < self.n_rows)]
+                valid[dr] = False
+                self.v4_overlay_stats["dup_pcm_excluded"] = int(dr.size)
+
+            hall_npy = cdir / "asr_hallucination_rows_v4.npy"
+            if hall_npy.exists():
+                hr = np.load(hall_npy).astype(np.int64)
+                hr = hr[(hr >= 0) & (hr < self.n_rows)]
+                mask_h = np.zeros(self.n_rows, dtype=bool)
+                mask_h[hr] = True
+                self.no_word_island_mask = mask_h
+                self.v4_overlay_stats["asr_hallucination_masked"] = int(hr.size)
+
+            elem_pq = cdir / "elem_c1_purified_v4.parquet"
+            if elem_pq.exists() and int(np.sum(self.domain_id == 5)) > 0:
+                import pyarrow.parquet as pq
+                etbl = pq.read_table(elem_pq, columns=["audio_path", "v4_vad_intervals_json"])
+                p_to_vad: Dict[str, Tuple[List[int], List[int]]] = {}
+                epaths = etbl["audio_path"].to_pylist()
+                evads = etbl["v4_vad_intervals_json"].to_pylist()
+                for ep, vj in zip(epaths, evads):
+                    if not ep:
+                        continue
+                    vs: List[int] = []
+                    ve: List[int] = []
+                    if vj:
+                        try:
+                            segs = json.loads(vj)
+                            for seg in segs:
+                                if len(seg) >= 2 and float(seg[1]) > float(seg[0]):
+                                    vs.append(int(round(float(seg[0]) * 1000.0)))
+                                    ve.append(int(round(float(seg[1]) * 1000.0)))
+                        except Exception:
+                            pass
+                    p_to_vad[str(ep)] = (vs, ve)
+                dom5_rows = np.flatnonzero(self.domain_id == 5)
+                ap_col = self.table["audio_path"]
+                kept_d5 = 0
+                drop_d5 = 0
+                for r in dom5_rows.tolist():
+                    ap = ap_col[r].as_py()
+                    if ap in p_to_vad:
+                        vs, ve = p_to_vad[ap]
+                        if vs:
+                            self.vad_override_ms[r] = (vs, ve)
+                        kept_d5 += 1
+                    else:
+                        valid[r] = False
+                        drop_d5 += 1
+                self.v4_overlay_stats["elem_c1_kept"] = kept_d5
+                self.v4_overlay_stats["elem_c1_dropped"] = drop_d5
+
+        if v4_prep_dir is not None:
+            pdir = Path(v4_prep_dir)
+            vad_pq = pdir / "dom34_fireredvad_v4.parquet"
+            if vad_pq.exists():
+                import pyarrow.parquet as pq
+                vtbl = pq.read_table(vad_pq)
+                r_idx = vtbl["row_idx"].to_numpy(zero_copy_only=False).astype(np.int64)
+                sp_ms = vtbl["vad_speech_ms"].to_numpy(zero_copy_only=False)
+                rms_v = vtbl["rms_db"].to_numpy(zero_copy_only=False)
+                snr_v = vtbl["snr_db"].to_numpy(zero_copy_only=False)
+                in_rng = (r_idx >= 0) & (r_idx < self.n_rows)
+                pos = np.full(self.n_rows, -1, dtype=np.int32)
+                valid_i = np.flatnonzero(in_rng)
+                pos[r_idx[valid_i]] = valid_i.astype(np.int32)
+                self.dom34_vad_pos = pos
+                self.dom34_vad_s_col = vtbl["vad_starts_ms"]
+                self.dom34_vad_e_col = vtbl["vad_ends_ms"]
+                # Update rms_db and snr_db with measured real values
+                rms_copy = np.array(self.rms_db, dtype=np.float32, copy=True)
+                rms_copy[r_idx[valid_i]] = rms_v[valid_i]
+                self.rms_db = rms_copy
+                if self.snr_db is None:
+                    snr_copy = np.full(self.n_rows, np.nan, dtype=np.float32)
+                else:
+                    snr_copy = np.array(self.snr_db, dtype=np.float32, copy=True)
+                snr_copy[r_idx[valid_i]] = snr_v[valid_i]
+                self.snr_db = snr_copy
+                too_short = valid_i[sp_ms[valid_i] < 250]
+                if too_short.size > 0:
+                    valid[r_idx[too_short]] = False
+                self.v4_overlay_stats["dom34_fireredvad_loaded"] = int(valid_i.size)
+                self.v4_overlay_stats["dom34_empty_dropped"] = int(too_short.size)
+
         self.valid_mask = valid
+
+    def pick_same_speaker_row(
+        self,
+        cls_id: int,
+        cur_row: int,
+        bucket_id: Optional[int],
+        rng: random.Random,
+        tried: Set[int],
+    ) -> Optional[int]:
+        """Find another valid row for the same speaker using O(1) local window scan first (0 extra RAM)."""
+        b_flag = (1 << int(bucket_id)) if bucket_id is not None else None
+        lo = max(0, int(cur_row) - 512)
+        hi = min(self.n_rows, int(cur_row) + 513)
+        local_cls = self.class_id[lo:hi]
+        local_valid = self.valid_mask[lo:hi] & (local_cls == cls_id)
+
+        cands: np.ndarray
+        if b_flag is not None:
+            local_b = local_valid & ((self.bucket_mask[lo:hi] & b_flag) != 0)
+            cands = np.flatnonzero(local_b) + lo
+            if cands.size <= 1:
+                cands = np.flatnonzero(local_valid) + lo
+        else:
+            cands = np.flatnonzero(local_valid) + lo
+
+        avail = [int(r) for r in cands if int(r) not in tried]
+        if avail:
+            return rng.choice(avail)
+
+        # Fallback full scan for smaller/scattered indices (e.g. unit tests)
+        if self.n_rows <= 500_000:
+            m = self.valid_mask & (self.class_id == cls_id)
+            if b_flag is not None:
+                mb = m & ((self.bucket_mask & b_flag) != 0)
+                c2 = np.flatnonzero(mb)
+                if c2.size == 0:
+                    c2 = np.flatnonzero(m)
+            else:
+                c2 = np.flatnonzero(m)
+            avail2 = [int(r) for r in c2 if int(r) not in tried]
+            if avail2:
+                return rng.choice(avail2)
+        return None
 
     def _normalize_domain_ratios(
         self,
         target_ratios: Optional[Union[Sequence[float], Dict[int, float]]],
+        bucket_id: Optional[int] = None,
+        long_bucket_domain_caps: Optional[Dict[int, Dict[int, float]]] = None,
     ) -> List[Tuple[int, float]]:
         if target_ratios is None:
             raw_items = list(
@@ -226,7 +446,54 @@ class VarLenArrowIndex:
         total_w = sum(w for _, w in active)
         if total_w <= 0.0:
             return []
-        return [(dom_id, w / total_w) for dom_id, w in active]
+        normed = [(dom_id, w / total_w) for dom_id, w in active]
+
+        # Apply optional long-bucket domain caps (e.g. b7/b8 cap Dom 3 & Dom 5 to prevent 778-spk memorization)
+        if bucket_id is not None and long_bucket_domain_caps and int(bucket_id) in long_bucket_domain_caps:
+            caps = long_bucket_domain_caps[int(bucket_id)]
+            capped_w: Dict[int, float] = {}
+            uncapped: List[Tuple[int, float]] = []
+            excess = 0.0
+            for dom_id, w in normed:
+                if dom_id in caps and w > caps[dom_id]:
+                    capped_w[dom_id] = float(caps[dom_id])
+                    excess += w - float(caps[dom_id])
+                else:
+                    uncapped.append((dom_id, w))
+            if excess > 0.0 and uncapped:
+                uncapped_sum = sum(w for _, w in uncapped)
+                if uncapped_sum > 0.0:
+                    rebalanced: List[Tuple[int, float]] = []
+                    for dom_id, w in normed:
+                        if dom_id in capped_w:
+                            rebalanced.append((dom_id, capped_w[dom_id]))
+                        else:
+                            rebalanced.append((dom_id, w + excess * (w / uncapped_sum)))
+                    normed = rebalanced
+
+        return normed
+
+    def _sample_rows_speaker_balanced(
+        self,
+        ds_rows: np.ndarray,
+        n_target: int,
+        max_utts_per_spk: int,
+        spk_temp_alpha: float,
+        rng: np.random.Generator,
+    ) -> np.ndarray:
+        if len(ds_rows) == 0 or n_target <= 0:
+            return np.zeros(0, dtype=np.int64)
+        c_ds = self.class_id[ds_rows]
+        order = np.argsort(c_ds, kind="mergesort")
+        sorted_rows = ds_rows[order]
+        sorted_c = c_ds[order]
+        uniq_c, starts, counts = np.unique(sorted_c, return_index=True, return_counts=True)
+        eff_counts = np.minimum(counts, max_utts_per_spk).astype(np.float64)
+        spk_weights = np.power(eff_counts, spk_temp_alpha)
+        spk_probs = spk_weights / spk_weights.sum()
+        chosen_spk_idx = rng.choice(len(uniq_c), size=n_target, replace=True, p=spk_probs)
+        offsets = (rng.random(n_target) * counts[chosen_spk_idx]).astype(np.int64)
+        return sorted_rows[starts[chosen_spk_idx] + offsets]
 
     def build_reweighted_pool(
         self,
@@ -236,17 +503,24 @@ class VarLenArrowIndex:
         spk_temp_alpha: float = 0.65,
         total_samples_per_epoch: int = 2_000_000,
         bucket_id: Optional[int] = None,
+        subcorpus_quotas: Optional[Dict[int, Dict[int, float]]] = DEFAULT_V4_SUBCORPUS_QUOTAS,
+        long_bucket_domain_caps: Optional[Dict[int, Dict[int, float]]] = DEFAULT_LONG_BUCKET_DOMAIN_CAPS,
+        min_spks_for_full_subcorpus_quota: int = 50,
     ) -> np.ndarray:
-        """Sample row indices honoring domain ratios (v2 0..2 or v3 0..5), speaker cap, and temperature smoothing.
+        """Sample row indices honoring domain ratios, sub-corpus quotas (Dom 3/4), long-bucket caps,
+        speaker cap, and temperature smoothing.
 
         When ``bucket_id`` is provided, restricts each domain to rows eligible for that
-        bucket (falling back to all valid rows of that domain only if empty) so short and
-        long buckets preserve consistent domain ratios.
+        bucket (falling back to all valid rows of that domain only if empty).
         """
         rng = np.random.default_rng(epoch_seed)
         selected_parts = []
         b_flag = (1 << int(bucket_id)) if bucket_id is not None else None
-        norm_ratios = self._normalize_domain_ratios(target_ratios)
+        norm_ratios = self._normalize_domain_ratios(
+            target_ratios,
+            bucket_id=bucket_id,
+            long_bucket_domain_caps=long_bucket_domain_caps,
+        )
         for dom_id, ratio in norm_ratios:
             n_target = int(round(total_samples_per_epoch * ratio))
             if n_target <= 0:
@@ -260,20 +534,47 @@ class VarLenArrowIndex:
                 ds_rows = np.nonzero(ds_mask)[0]
             if len(ds_rows) == 0:
                 continue
-            c_ds = self.class_id[ds_rows]
-            # Group by speaker for cap & temperature smoothing
-            order = np.argsort(c_ds, kind="mergesort")
-            sorted_rows = ds_rows[order]
-            sorted_c = c_ds[order]
-            uniq_c, starts, counts = np.unique(sorted_c, return_index=True, return_counts=True)
-            eff_counts = np.minimum(counts, max_utts_per_spk).astype(np.float64)
-            spk_weights = np.power(eff_counts, spk_temp_alpha)
-            spk_probs = spk_weights / spk_weights.sum()
-            # Draw speakers with replacement, then pick random clip within each speaker
-            chosen_spk_idx = rng.choice(len(uniq_c), size=n_target, replace=True, p=spk_probs)
-            offsets = (rng.random(n_target) * counts[chosen_spk_idx]).astype(np.int64)
-            chosen_rows = sorted_rows[starts[chosen_spk_idx] + offsets]
-            selected_parts.append(chosen_rows)
+
+            # A-P1-2: Apply explicit sub-corpus sampling quotas inside Domain 3 / Domain 4
+            dom_quotas = (subcorpus_quotas or {}).get(dom_id)
+            if dom_quotas:
+                sub_ids = self.dataset_id[ds_rows]
+                uniq_subs = np.unique(sub_ids)
+                if len(uniq_subs) >= 2:
+                    sub_rows_map: Dict[int, np.ndarray] = {}
+                    sub_spk_counts: Dict[int, int] = {}
+                    for sid in uniq_subs.tolist():
+                        sr_rows = ds_rows[sub_ids == sid]
+                        sub_rows_map[int(sid)] = sr_rows
+                        sub_spk_counts[int(sid)] = int(len(np.unique(self.class_id[sr_rows])))
+
+                    has_rich_sub = any(c >= min_spks_for_full_subcorpus_quota for c in sub_spk_counts.values())
+                    is_long_bucket = (bucket_id is not None and int(bucket_id) >= 7)
+                    weighted_subs: List[Tuple[int, float]] = []
+                    for sid in sorted(sub_rows_map.keys()):
+                        base_q = float(dom_quotas.get(sid, 0.05))
+                        if base_q <= 0.0:
+                            continue
+                        # In long buckets b7/b8, taper sub-corpora with very few eligible speakers
+                        if is_long_bucket and has_rich_sub and sub_spk_counts[sid] < min_spks_for_full_subcorpus_quota:
+                            base_q *= sub_spk_counts[sid] / float(max(1, min_spks_for_full_subcorpus_quota))
+                        weighted_subs.append((sid, base_q))
+
+                    allocs = _allocate_counts(n_target, weighted_subs)
+                    if allocs:
+                        for sid, n_sub in allocs:
+                            part = self._sample_rows_speaker_balanced(
+                                sub_rows_map[sid], n_sub, max_utts_per_spk, spk_temp_alpha, rng
+                            )
+                            if len(part) > 0:
+                                selected_parts.append(part)
+                        continue
+
+            chosen_rows = self._sample_rows_speaker_balanced(
+                ds_rows, n_target, max_utts_per_spk, spk_temp_alpha, rng
+            )
+            if len(chosen_rows) > 0:
+                selected_parts.append(chosen_rows)
 
         pool = np.concatenate(selected_parts) if selected_parts else np.zeros(0, dtype=np.int64)
         rng.shuffle(pool)
@@ -286,8 +587,10 @@ class VarLenArrowIndex:
         max_utts_per_spk: int = 350,
         spk_temp_alpha: float = 0.65,
         samples_per_bucket: int = 400_000,
+        subcorpus_quotas: Optional[Dict[int, Dict[int, float]]] = DEFAULT_V4_SUBCORPUS_QUOTAS,
+        long_bucket_domain_caps: Optional[Dict[int, Dict[int, float]]] = DEFAULT_LONG_BUCKET_DOMAIN_CAPS,
     ) -> Dict[int, np.ndarray]:
-        """Build per-bucket corpus-stratified row pools so short & long buckets keep consistent ratios."""
+        """Build per-bucket corpus-stratified row pools so short & long buckets keep balanced ratios."""
         pools: Dict[int, np.ndarray] = {}
         fallback_pool: Optional[np.ndarray] = None
         for b_id, _, _, _, _ in PAIRED_BUCKET_SPECS:
@@ -298,6 +601,8 @@ class VarLenArrowIndex:
                 spk_temp_alpha=spk_temp_alpha,
                 total_samples_per_epoch=samples_per_bucket,
                 bucket_id=b_id,
+                subcorpus_quotas=subcorpus_quotas,
+                long_bucket_domain_caps=long_bucket_domain_caps,
             )
             if len(p) == 0:
                 if fallback_pool is None:
@@ -308,6 +613,8 @@ class VarLenArrowIndex:
                         spk_temp_alpha=spk_temp_alpha,
                         total_samples_per_epoch=samples_per_bucket,
                         bucket_id=None,
+                        subcorpus_quotas=subcorpus_quotas,
+                        long_bucket_domain_caps=None,
                     )
                 p = fallback_pool
             pools[b_id] = p
@@ -352,6 +659,8 @@ class VarLenAudioDataset(Dataset):
         sr: int = 16000,
         enable_kd: bool = True,
         a1_prob: float = 0.35,
+        short_gate_same_spk_retries: int = 2,
+        heavy_noise_snr_threshold_db: float = 10.0,
     ):
         self.index = index
         self.mode = mode
@@ -360,6 +669,16 @@ class VarLenAudioDataset(Dataset):
         self.sr = sr
         self.enable_kd = bool(enable_kd)
         self.a1_prob = float(a1_prob)
+        self.short_gate_same_spk_retries = int(max(0, short_gate_same_spk_retries))
+        self.heavy_noise_snr_threshold_db = float(heavy_noise_snr_threshold_db)
+
+        self._aug_supports_skip_noise = False
+        if self.augmentor is not None:
+            try:
+                sig = inspect.signature(self.augmentor.__call__)
+                self._aug_supports_skip_noise = "skip_noise" in sig.parameters
+            except Exception:
+                self._aug_supports_skip_noise = False
 
         self.audio_path_col = index.table["audio_path"]
         self.rec_key_col = index.table["rec_key"]
@@ -386,8 +705,15 @@ class VarLenAudioDataset(Dataset):
         offset_ms: float = 0.0,
     ) -> List[Tuple[int, int]]:
         sr = self.sr
-        vad_s = self.vad_s_col[row_idx].as_py() or []
-        vad_e = self.vad_e_col[row_idx].as_py() or []
+        if row_idx in self.index.vad_override_ms:
+            vad_s, vad_e = self.index.vad_override_ms[row_idx]
+        elif self.index.dom34_vad_pos is not None and int(self.index.dom34_vad_pos[row_idx]) >= 0:
+            vp = int(self.index.dom34_vad_pos[row_idx])
+            vad_s = self.index.dom34_vad_s_col[vp].as_py() or []
+            vad_e = self.index.dom34_vad_e_col[vp].as_py() or []
+        else:
+            vad_s = self.vad_s_col[row_idx].as_py() or []
+            vad_e = self.vad_e_col[row_idx].as_py() or []
         spans = [
             (
                 int(round((s - offset_ms) * sr / 1000.0)),
@@ -398,13 +724,28 @@ class VarLenAudioDataset(Dataset):
         spans = [(max(0, s), min(wav_len, e)) for s, e in spans if min(wav_len, e) > max(0, s)]
         if not spans:
             spans = [(0, wav_len)]
-        # Un-trimmed public corpora carry trivial full-clip VAD [(0, len(wav))];
-        # trim leading/trailing silence so short/long crops land on active speech.
-        if wav is not None and spans == [(0, wav_len)] and wav_len > int(0.8 * sr):
-            spans = [_trim_active_span(wav, sr)]
+
+        # A-P0-4 fix: use <=32-sample tolerance (not exact equality) so millisecond rounding
+        # differences of 1-8 samples in BAAI/Samromur/CN-Celeb1/KeSpeech never skip trimming;
+        # also trigger trimming whenever needs_vad_trim=True.
+        is_single_full_span = (
+            len(spans) == 1
+            and abs(spans[0][0]) <= 32
+            and abs(spans[0][1] - wav_len) <= 32
+        )
+        needs_trim = bool(
+            self.index.needs_vad_trim is not None and self.index.needs_vad_trim[row_idx]
+        )
+        if wav is not None and (is_single_full_span or needs_trim) and wav_len > int(0.8 * sr):
+            t_s, t_e = _trim_active_span(wav, sr)
+            if is_single_full_span:
+                spans = [(t_s, t_e)]
+            else:
+                refined = [(max(s, t_s), min(e, t_e)) for s, e in spans if min(e, t_e) > max(s, t_s)]
+                spans = refined if refined else [(t_s, t_e)]
         return spans
 
-    def _crop_from_wav_with_span(
+    def _crop_from_wav_with_span_and_gate(
         self,
         wav: np.ndarray,
         row_idx: int,
@@ -412,34 +753,45 @@ class VarLenAudioDataset(Dataset):
         max_s: float,
         rng: random.Random,
         offset_ms: float = 0.0,
-    ) -> Tuple[np.ndarray, float, int, int]:
-        """Crop a clean segment in [min_s, max_s], returning (seg, dur_s, start_idx, end_idx)."""
+    ) -> Tuple[np.ndarray, float, int, int, bool]:
+        """Crop a clean segment in [min_s, max_s], returning (seg, dur_s, start_idx, end_idx, gate_passed)."""
         sr = self.sr
         clip_rms_db = float(self.index.rms_db[row_idx])
         if (not math.isfinite(clip_rms_db) or abs(clip_rms_db + 24.0) < 1e-3) and len(wav) > 0:
             clip_rms_db = 20.0 * math.log10(float(np.sqrt(np.mean(wav * wav))) + 1e-6)
 
         # View 1: 1-N complete word/char islands when target bucket <= 2.0s (55% prob if available)
-        if self.mode != "fixed5s" and max_s <= 2.0 and rng.random() < 0.55:
+        allow_wi = self.index.no_word_island_mask is None or not bool(self.index.no_word_island_mask[row_idx])
+        if allow_wi and self.mode != "fixed5s" and max_s <= 2.0 and rng.random() < 0.55:
             ws = self.w_s_col[row_idx].as_py() or []
             we = self.w_e_col[row_idx].as_py() or []
             wf = self.w_f_col[row_idx].as_py() or []
-            cand = [
-                k for k in range(len(ws))
-                if min_s <= ((we[k] - ws[k]) / 1000.0) <= max_s
-                and (ws[k] >= offset_ms)
-                and (int(round((we[k] - offset_ms) * sr / 1000.0)) <= len(wav))
-            ]
+            cand_clean = []
+            cand_tight = []
+            for k in range(len(ws)):
+                if (
+                    min_s <= ((we[k] - ws[k]) / 1000.0) <= max_s
+                    and (ws[k] >= offset_ms)
+                    and (int(round((we[k] - offset_ms) * sr / 1000.0)) <= len(wav))
+                ):
+                    fl = int(wf[k]) if k < len(wf) else 0
+                    # A-P1-3: prefer non-double-tight islands (flags != 3) before falling back to tight
+                    if fl != 3:
+                        cand_clean.append(k)
+                    else:
+                        cand_tight.append(k)
+            rng.shuffle(cand_clean)
+            rng.shuffle(cand_tight)
+            cand = cand_clean + cand_tight
             if cand:
-                rng.shuffle(cand)
                 for k in cand[:3]:
                     s_i = max(0, int(round((ws[k] - offset_ms) * sr / 1000.0)))
                     e_i = min(len(wav), int(round((we[k] - offset_ms) * sr / 1000.0)))
                     seg = wav[s_i:e_i]
                     if pass_short_waveform_gate(seg, clip_rms_db, sr=sr):
-                        fl = int(wf[k])
+                        fl = int(wf[k]) if k < len(wf) else 0
                         seg = apply_hann_edge_fade(seg, bool(fl & 1), bool(fl & 2), sr=sr)
-                        return seg, len(seg) / float(sr), s_i, e_i
+                        return seg, len(seg) / float(sr), s_i, e_i, True
 
         # View 2/3: Safe VAD contiguous span crop
         target_s = max_s if self.mode == "fixed5s" else rng.uniform(min_s, max_s)
@@ -466,14 +818,14 @@ class VarLenAudioDataset(Dataset):
                 tight_r = c_e < e_i
                 if pass_short_waveform_gate(cand_seg, clip_rms_db, sr=sr):
                     cand_seg = apply_hann_edge_fade(cand_seg, tight_l, tight_r, sr=sr)
-                    return cand_seg, len(cand_seg) / float(sr), c_s, c_e
+                    return cand_seg, len(cand_seg) / float(sr), c_s, c_e, True
                 cand_rms = float(np.sqrt(np.mean(cand_seg * cand_seg) + 1e-12)) if len(cand_seg) > 0 else 0.0
                 if cand_rms > best_rms:
                     best_rms = cand_rms
                     best_tuple = (cand_seg, c_s, c_e, tight_l, tight_r)
             seg, c_s, c_e, tight_l, tight_r = best_tuple
             seg = apply_hann_edge_fade(seg, tight_l, tight_r, sr=sr)
-            return seg, len(seg) / float(sr), c_s, c_e
+            return seg, len(seg) / float(sr), c_s, c_e, False
 
         # Long / fixed5s crop
         s_i, e_i = rng.choice(long_enough) if long_enough else max(spans, key=lambda sp: sp[1] - sp[0])
@@ -487,7 +839,21 @@ class VarLenAudioDataset(Dataset):
             # Fixed-5s E1 baseline mirrors LM wrap-pad only if clip < 5s
             reps = (req // len(seg)) + 1
             seg = np.tile(seg, reps)[:req]
-        return seg, len(seg) / float(sr), c_s, c_e
+        return seg, len(seg) / float(sr), c_s, c_e, True
+
+    def _crop_from_wav_with_span(
+        self,
+        wav: np.ndarray,
+        row_idx: int,
+        min_s: float,
+        max_s: float,
+        rng: random.Random,
+        offset_ms: float = 0.0,
+    ) -> Tuple[np.ndarray, float, int, int]:
+        seg, dur_s, s_i, e_i, _ = self._crop_from_wav_with_span_and_gate(
+            wav, row_idx, min_s, max_s, rng, offset_ms=offset_ms
+        )
+        return seg, dur_s, s_i, e_i
 
     def _crop_from_wav(
         self,
@@ -622,12 +988,15 @@ class VarLenAudioDataset(Dataset):
                 w = w[s_i:e_i]
         return w, offset_ms
 
-    def _pick_retry_row(self, min_s: float, max_s: float, rng: random.Random, tried: Set[int]) -> Optional[int]:
-        pool = self._valid_rows
+    def _infer_bucket_id(self, min_s: float, max_s: float) -> Optional[int]:
         for b_id, lo, hi, _, _ in PAIRED_BUCKET_SPECS:
             if abs(lo - min_s) < 1e-6 and abs(hi - max_s) < 1e-6:
-                pool = self._bucket_valid_rows.get(b_id, self._valid_rows)
-                break
+                return b_id
+        return None
+
+    def _pick_retry_row(self, min_s: float, max_s: float, rng: random.Random, tried: Set[int]) -> Optional[int]:
+        b_id = self._infer_bucket_id(min_s, max_s)
+        pool = self._bucket_valid_rows.get(b_id, self._valid_rows) if b_id is not None else self._valid_rows
         if len(pool) == 0:
             return None
         for _ in range(8):
@@ -639,6 +1008,7 @@ class VarLenAudioDataset(Dataset):
     def fetch_item(self, row_idx: int, min_s: float, max_s: float, pad_s: float, seed: int) -> Dict[str, object]:
         rng = random.Random(seed)
         pad_len = int(round(pad_s * self.sr))
+        b_id = self._infer_bucket_id(min_s, max_s)
 
         # Decode with up to 5 retries on valid rows so broken audio never feeds all-zeros into BN
         decode_ok = False
@@ -665,16 +1035,56 @@ class VarLenAudioDataset(Dataset):
                 cur_row = nxt
 
         cls_id = int(self.index.class_id[cur_row])
+        seg, dur_s, stu_s, stu_e, gate_passed = self._crop_from_wav_with_span_and_gate(
+            wav, cur_row, min_s, max_s, rng, offset_ms=seek_offset_ms
+        )
+
+        # A-P0-4 fix: if all 5 short-waveform gate attempts fail, retry up to 2 alternate
+        # utterances from the SAME speaker; if still failing, mask sample_weight to 0.0!
+        if decode_ok and not gate_passed and self.short_gate_same_spk_retries > 0:
+            tried_gate: Set[int] = {cur_row}
+            for _ in range(self.short_gate_same_spk_retries):
+                alt_row = self.index.pick_same_speaker_row(
+                    cls_id=cls_id,
+                    cur_row=cur_row,
+                    bucket_id=b_id,
+                    rng=rng,
+                    tried=tried_gate,
+                )
+                if alt_row is None:
+                    break
+                tried_gate.add(alt_row)
+                alt_path = self.audio_path_col[alt_row].as_py()
+                try:
+                    alt_w, alt_off = self._decode_audio_row(alt_path, alt_row, max_s=max_s, rng=rng)
+                    if len(alt_w) >= int(0.25 * self.sr) and np.isfinite(alt_w).all():
+                        alt_w = np.ascontiguousarray(alt_w, dtype=np.float32)
+                        a_seg, a_dur, a_s, a_e, a_ok = self._crop_from_wav_with_span_and_gate(
+                            alt_w, alt_row, min_s, max_s, rng, offset_ms=alt_off
+                        )
+                        if a_ok:
+                            cur_row = alt_row
+                            wav = alt_w
+                            seek_offset_ms = alt_off
+                            seg, dur_s, stu_s, stu_e, gate_passed = a_seg, a_dur, a_s, a_e, True
+                            break
+                except Exception:
+                    continue
+
         tier = int(self.index.tier[cur_row])
         sub_tier = int(self.index.sub_tier[cur_row])
         rec_key = self.rec_key_col[cur_row].as_py()
 
-        seg, dur_s, stu_s, stu_e = self._crop_from_wav_with_span(
-            wav, cur_row, min_s, max_s, rng, offset_ms=seek_offset_ms
-        )
-
         tier_scale = 1.0 if tier == 1 else (0.85 if tier == 2 else 0.70)
-        sample_weight = 0.0 if not decode_ok else (0.30 if sub_tier == 33 else 1.0)
+        # A-P0-4 + A-P2-1: mask out decode/gate failures (0.0); downweight SUB_B1 (0.50) & SUB_B3 (0.30)
+        if not decode_ok or not gate_passed:
+            sample_weight = 0.0
+        elif sub_tier == 33:
+            sample_weight = 0.30
+        elif sub_tier == 31:
+            sample_weight = 0.50
+        else:
+            sample_weight = 1.0
 
         # Dual-Anchor setup: 65% Anchor 2 (offline LOO cross-recording centroid) +
         # 35% Anchor 1 (CLEAN non-overlapping teacher crop; strong_decouple applies ONLY to student with dur_s < 2.0!)
@@ -683,18 +1093,13 @@ class VarLenAudioDataset(Dataset):
         anchor1_wav = np.zeros(int(3.0 * self.sr), dtype=np.float32)
         anchor1_len = 0
         student_strong_decouple = False
-        if self.mode == "varlen_distill" and self.enable_kd and decode_ok and dur_s < 3.0:
+        if self.mode == "varlen_distill" and self.enable_kd and decode_ok and gate_passed and dur_s < 3.0:
             use_anchor2 = (self.loo_store is not None) and (rng.random() < (1.0 - self.a1_prob))
             if use_anchor2:
                 vec = self.loo_store.get_loo_centroid(cls_id, rec_key)
                 if vec is not None:
                     anchor_emb = vec
                     has_anchor = True
-            # Anchor 1 fallback:
-            # - Without LOO store: fire with probability a1_prob (0.35) ONLY for dur_s < 2.0
-            #   (so Bucket 4 2.0-3.0s never enters strong_decouple or bypasses stage3_gentle_long).
-            # - With LOO store: fallback on remaining 35% / single-recording speakers,
-            #   gating student_strong_decouple strictly to dur_s < 2.0.
             if not has_anchor and len(wav) >= int(2.0 * self.sr):
                 allow_a1 = (dur_s < 2.0 and rng.random() < self.a1_prob) if self.loo_store is None else True
                 if allow_a1:
@@ -708,15 +1113,32 @@ class VarLenAudioDataset(Dataset):
                         anchor1_len = l1
                         student_strong_decouple = (dur_s < 2.0)
 
+        # A-P2-1: skip redundant noise augmentation if metadata already indicates heavy noise / low SNR
+        skip_noise = (sub_tier == 24)
+        if not skip_noise and self.index.snr_db is not None:
+            clip_snr = float(self.index.snr_db[cur_row])
+            if math.isfinite(clip_snr) and clip_snr < self.heavy_noise_snr_threshold_db:
+                skip_noise = True
+
         # Apply acoustic augmentation ONLY to student view (never to teacher anchor1_wav!)
         if self.augmentor is not None and decode_ok and len(seg) > 0:
-            seg = self.augmentor(
-                seg,
-                dur_s=dur_s,
-                sub_tier=sub_tier,
-                rng=rng,
-                strong_decouple=student_strong_decouple,
-            )
+            if self._aug_supports_skip_noise:
+                seg = self.augmentor(
+                    seg,
+                    dur_s=dur_s,
+                    sub_tier=sub_tier,
+                    rng=rng,
+                    strong_decouple=student_strong_decouple,
+                    skip_noise=skip_noise,
+                )
+            else:
+                seg = self.augmentor(
+                    seg,
+                    dur_s=dur_s,
+                    sub_tier=sub_tier,
+                    rng=rng,
+                    strong_decouple=student_strong_decouple,
+                )
 
         real_len = min(len(seg), pad_len)
         padded = np.zeros(pad_len, dtype=np.float32)

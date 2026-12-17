@@ -54,7 +54,8 @@ def get_filterbanks(low_freq: int = 20,
                     high_freq: int = 7600,
                     nfilt: int = 80,
                     nfft: int = 512,
-                    samplerate: int = 16000):
+                    samplerate: int = 16000,
+                    fix_mel_grid: bool = False):
     """Compute a Mel-filterbank. The filters are stored in the rows, the columns correspond
     to fft bins. The filters are returned as an array of size nfilt * (nfft/2 + 1)
     :param nfilt: the number of filters in the filterbank, default 20.
@@ -74,7 +75,13 @@ def get_filterbanks(low_freq: int = 20,
     center_mel = melpoints[1:-1].reshape(1, -1)
     upper_edge_mel = melpoints[2:].reshape(1, -1)
 
-    spectrogram_bins_mel = hz2mel(np.linspace(0, samplerate // 2, nfft))[1:].reshape(-1, 1)
+    if fix_mel_grid:
+        # Exact physical DFT bin frequencies k * (samplerate / (2 * nfft)) for k = 0..nfft-1
+        # (eliminates the 31.25 Hz Nyquist grid drift from linspace(0, sr/2, nfft)).
+        bin_freqs = np.arange(nfft, dtype=np.float64) * (float(samplerate) / float(2 * nfft))
+        spectrogram_bins_mel = hz2mel(bin_freqs[1:]).reshape(-1, 1)
+    else:
+        spectrogram_bins_mel = hz2mel(np.linspace(0, samplerate // 2, nfft))[1:].reshape(-1, 1)
 
     lower_slopes = (spectrogram_bins_mel - lower_edge_mel) / (
         center_mel - lower_edge_mel)
@@ -107,6 +114,7 @@ class SpectralFeaturesTF(nn.Module):
                  fft_mode: str = 'abs',
                  sqrt_real_imag: bool = False,
                  return_img: bool = False,
+                 fix_mel_grid: bool = False,
                  **kwargs):
         """
         Requirements
@@ -165,6 +173,7 @@ class SpectralFeaturesTF(nn.Module):
             fft_mode = 'abs'
         self.fft_mode = fft_mode
         self.log_mels = log_mels
+        self.fix_mel_grid = bool(fix_mel_grid)
         self.build()
 
     def build(self):
@@ -212,7 +221,8 @@ class SpectralFeaturesTF(nn.Module):
                                             nfft=self.nfft // 2,
                                             samplerate=self.samplerate,
                                             low_freq=self.low_freq,
-                                            high_freq=self.high_freq)
+                                            high_freq=self.high_freq,
+                                            fix_mel_grid=self.fix_mel_grid)
             linear_to_mel_weight_matrix = linear_to_mel_weight_matrix[:,:,None]
             self.register_buffer('melbanks_pt', 
                                  torch.from_numpy(linear_to_mel_weight_matrix).permute(1,0,2).float())
@@ -496,11 +506,24 @@ class TFMelBanks(nn.Module):
         freq_start_bin = 0,
         freq_mask_width = (0, 8), 
         time_mask_width = (0, 10),
-        eps = 1e-8
+        eps = 1e-8,
+        fix_mel_grid: bool = False,
+        gated_cmn: bool = False,
+        cmn_half_frames: float = 40.0,
+        cmn_min_frames = None,
+        cmn_global_mean = None,
+        cmn_learnable_mean: bool = True,
     ):
         super().__init__()
         self._kernel_length = win_length
         self._hop = hop_length
+        self.n_mels = int(n_mels)
+        self.fix_mel_grid = bool(fix_mel_grid)
+        self.gated_cmn = bool(gated_cmn)
+        if cmn_min_frames is not None:
+            cmn_half_frames = float(cmn_min_frames)
+        self.cmn_half_frames = float(cmn_half_frames)
+        self.cmn_learnable_mean = bool(cmn_learnable_mean)
         self.torchfbank = MaskSequential(
             NormalizeAudio(eps) if norm_signal else nn.Identity(),
             PreEmphasis() if do_preemph else nn.Identity(),
@@ -522,9 +545,19 @@ class TFMelBanks(nn.Module):
                 fft_mode = 'abs',
                 sqrt_real_imag = False,
                 return_img = False,
+                fix_mel_grid = self.fix_mel_grid,
             )
         )
         self.eps = eps
+        if self.gated_cmn:
+            if cmn_global_mean is not None:
+                init_vec = torch.as_tensor(cmn_global_mean, dtype=torch.float32).reshape(1, self.n_mels, 1)
+            else:
+                init_vec = torch.zeros(1, self.n_mels, 1, dtype=torch.float32)
+            if self.cmn_learnable_mean:
+                self.cmn_global_mean = nn.Parameter(init_vec)
+            else:
+                self.register_buffer("cmn_global_mean", init_vec)
         if do_spec_aug:
             self.specaug = FbankAug(
                 freq_start_bin=freq_start_bin,
@@ -533,27 +566,76 @@ class TFMelBanks(nn.Module):
         else:
             self.specaug = nn.Identity()
 
+    @torch.no_grad()
+    def init_cmn_global_mean_(self, mean_vec: torch.Tensor) -> None:
+        """Initialize gated CMN global log-mel mean from real speech statistics."""
+        if not self.gated_cmn:
+            return
+        v = torch.as_tensor(mean_vec, dtype=self.cmn_global_mean.dtype, device=self.cmn_global_mean.device)
+        self.cmn_global_mean.copy_(v.reshape(1, self.n_mels, 1))
+
+    @torch.no_grad()
+    def raw_log_mel(self, x: torch.Tensor, mask=None):
+        """Compute pre-CMN log-mel features (for estimating real speech global mean)."""
+        x = x.float()
+        with torch.amp.autocast(x.device.type, enabled=False):
+            if mask is None:
+                return (self.torchfbank(x) + self.eps).log()
+            feat, fmask = self.torchfbank(x, mask)
+            return torch.log(feat + self.eps) * fmask, fmask
+
     def forward(self, x, mask=None):
         xdtype = x.dtype
         x = x.float()
         base_mask = mask
-        with torch.no_grad():
+        if not self.gated_cmn:
+            with torch.no_grad():
+                with torch.amp.autocast(x.device.type, enabled=False):
+                    if mask is None:
+                        x = self.torchfbank(x)+self.eps
+                        x = x.log()
+                        x = x - torch.mean(x, dim=-1, keepdim=True)
+                    else:
+                        x, mask = self.torchfbank(x, mask)
+                        # Re-zero the padded frames: the per-bin mean subtraction
+                        # below leaves them at a non-zero offset, and the backbone's
+                        # stem convolves over the time axis, so a non-zero padded
+                        # region would leak into the real frames.
+                        x = torch.log(x + self.eps) * mask
+                        # Per-frequency-bin mean over the real frames only.  Doing
+                        # it after the log (rather than inside the front end)
+                        # reproduces the reference arithmetic exactly.
+                        x = (x - mask_mean(x, mask, dim=-1)) * mask
+                    if self.training:
+                        if getattr(self.specaug, "mask_aware", False):
+                            x = self.specaug(x, mask)
+                        else:
+                            x = self.specaug(x)
+        else:
+            # Gated CMN: gate = T / (T + T_half), blending utterance mean with
+            # learnable/running global log-mel mean so short utterances (<0.5s)
+            # retain static vowel formant envelopes while >=3s stays near-CMN.
+            with torch.no_grad():
+                with torch.amp.autocast(x.device.type, enabled=False):
+                    if mask is None:
+                        x = (self.torchfbank(x) + self.eps).log()
+                    else:
+                        x, mask = self.torchfbank(x, mask)
+                        x = torch.log(x + self.eps) * mask
             with torch.amp.autocast(x.device.type, enabled=False):
                 if mask is None:
-                    x = self.torchfbank(x)+self.eps
-                    x = x.log()
-                    x = x - torch.mean(x, dim=-1, keepdim=True)
+                    utt_mean = torch.mean(x, dim=-1, keepdim=True)
+                    # Dynamic ONNX-safe frame count tensor (B, 1, 1) without baking T
+                    t_frames = (x[:, :1, :] * 0.0 + 1.0).sum(dim=-1, keepdim=True)
+                    gate = t_frames / (t_frames + self.cmn_half_frames)
+                    eff_mean = gate * utt_mean + (1.0 - gate) * self.cmn_global_mean.float()
+                    x = x - eff_mean
                 else:
-                    x, mask = self.torchfbank(x, mask)
-                    # Re-zero the padded frames: the per-bin mean subtraction
-                    # below leaves them at a non-zero offset, and the backbone's
-                    # stem convolves over the time axis, so a non-zero padded
-                    # region would leak into the real frames.
-                    x = torch.log(x + self.eps) * mask
-                    # Per-frequency-bin mean over the real frames only.  Doing
-                    # it after the log (rather than inside the front end)
-                    # reproduces the reference arithmetic exactly.
-                    x = (x - mask_mean(x, mask, dim=-1)) * mask
+                    utt_mean = mask_mean(x, mask, dim=-1)
+                    t_frames = (mask > 0.5).to(x.dtype).sum(dim=-1, keepdim=True).clamp_min(1.0)
+                    gate = t_frames / (t_frames + self.cmn_half_frames)
+                    eff_mean = gate * utt_mean + (1.0 - gate) * self.cmn_global_mean.float()
+                    x = (x - eff_mean) * mask
                 if self.training:
                     if getattr(self.specaug, "mask_aware", False):
                         x = self.specaug(x, mask)

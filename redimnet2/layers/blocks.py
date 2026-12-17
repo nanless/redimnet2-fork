@@ -3,7 +3,7 @@ import torch.nn as nn
 from redimnet2.layers.layernorm import LayerNorm
 from redimnet2.layers.resblocks import ResBasicBlock
 from redimnet2.layers.convnext import ConvNeXtLikeBlock
-from redimnet2.layers.masking import as_mask_like, mask_aware_seq, rezero
+from redimnet2.layers.masking import MaskedBatchNorm1d, as_mask_like, mask_aware_seq, rezero
 from redimnet2.layers.attention import (
     TransformerEncoderLayer,
     StableTransformerEncoderLayer,
@@ -165,6 +165,49 @@ def build_internal_1d_tcm_block(hC, block_type, pos_ker_sz, **kwargs):
     return mask_aware_seq(tcm)
 
 
+class AdaptiveLocalContext1d(nn.Module):
+    """Stride-adaptive local depthwise 1D branch with zero-init residual gate.
+
+    Fixes k=59 89.8% zero-padding on 0.25s clips at stt=4 while preserving
+    100% step-0 identity when warm-starting from pretrained B6 checkpoints.
+    """
+    mask_aware = True
+
+    def __init__(self, hC: int, time_stride: int = 1, local_kernel=None):
+        super().__init__()
+        if local_kernel is None:
+            # stt=1 -> k=9 (90ms), stt=2 -> k=5 (100ms), stt=4 -> k=3 (120ms)
+            k = max(3, int(round(9.0 / max(1, int(time_stride)))))
+            if k % 2 == 0:
+                k += 1
+            local_kernel = k
+        self.time_stride = int(time_stride)
+        self.kernel_size = int(local_kernel)
+        self.dwconv = nn.Conv1d(
+            hC, hC, kernel_size=self.kernel_size, padding=self.kernel_size // 2, groups=hC
+        )
+        self.norm = MaskedBatchNorm1d(hC)
+        self.act = nn.GELU()
+        self.pwconv = nn.Conv1d(hC, hC, kernel_size=1)
+        self.res_scale = nn.Parameter(torch.zeros(1, hC, 1))
+
+    def extra_repr(self) -> str:
+        return f"time_stride={self.time_stride}, kernel_size={self.kernel_size}"
+
+    def forward(self, x: torch.Tensor, mask=None):
+        if mask is not None:
+            x = rezero(x, mask)
+        h = self.dwconv(x)
+        if mask is not None:
+            h, _ = self.norm(h, mask)
+        else:
+            h = self.norm(h)
+        h = self.pwconv(self.act(h)) * self.res_scale
+        if mask is None:
+            return h
+        return rezero(h, mask), mask
+
+
 class TimeContextBlock1d(nn.Module):
     mask_aware = True
     def __init__(self, 
@@ -174,29 +217,45 @@ class TimeContextBlock1d(nn.Module):
         block_type = 'att',
         red_dim_conv = None,
         exp_dim_conv = None,
+        time_stride: int = 1,
+        adaptive_tcm: bool = False,
+        adaptive_local_kernel = None,
         **kwargs
     ):
         super().__init__()
         assert pos_ker_sz 
+        self.adaptive_tcm = bool(adaptive_tcm)
+        self.time_stride = int(time_stride)
         
         self.red_dim_conv = nn.Sequential(
             nn.Conv1d(C,hC,1),
             LayerNorm(hC, eps=1e-6, data_format="channels_first")
         )
         self.tcm = build_internal_1d_tcm_block(hC, block_type, pos_ker_sz, **kwargs)
+        if self.adaptive_tcm:
+            self.local_tcm = AdaptiveLocalContext1d(
+                hC, time_stride=self.time_stride, local_kernel=adaptive_local_kernel
+            )
         self.exp_dim_conv = nn.Conv1d(hC,C,1)
 
     def forward(self,x,mask=None):
         skip = x
         x = self.red_dim_conv(x)
+        local_tcm = getattr(self, "local_tcm", None)
         if mask is not None:
             # `red_dim_conv` ends in a `channels_first` LayerNorm, which
             # normalizes over the time axis, so the padded frames have to be
             # re-zeroed before the time-context block reads them.
             x = rezero(x, mask)
+            x_loc = local_tcm(x, mask)[0] if local_tcm is not None else None
             x, _ = self.tcm(x, mask)
+            if x_loc is not None:
+                x = rezero(x + x_loc, mask)
         else:
+            x_loc = local_tcm(x) if local_tcm is not None else None
             x = self.tcm(x)
+            if x_loc is not None:
+                x = x + x_loc
         x = self.exp_dim_conv(x)
         out = skip + x
         if mask is None:

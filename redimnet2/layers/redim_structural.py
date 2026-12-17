@@ -95,12 +95,19 @@ class MaskedTo2d(nn.Module):
 
     mask_aware = True
 
-    def __init__(self, f, c):
+    def __init__(self, f, c, fpe=None):
         super().__init__()
         self.inner = to2d(f=f, c=c)
+        if fpe is not None:
+            self.fpe = fpe
 
     def forward(self, x, mask=None):
         out = self.inner(x)
+        fpe = getattr(self, "fpe", None)
+        if fpe is not None:
+            if mask is None:
+                return fpe(out)
+            return fpe(out, mask)
         if mask is None:
             return out
         return out, mask

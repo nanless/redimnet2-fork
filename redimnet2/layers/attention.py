@@ -44,7 +44,7 @@ class RotaryEmbedding(nn.Module):
         self._cached_len = seq_len
 
     def forward(self, seq_len: int, device, dtype):
-        if seq_len > self._cached_len:
+        if not torch.jit.is_tracing() and seq_len > self._cached_len:
             self._build_cache(seq_len)
         cos = self._cos_cache[:seq_len].to(device=device, dtype=dtype)
         sin = self._sin_cache[:seq_len].to(device=device, dtype=dtype)

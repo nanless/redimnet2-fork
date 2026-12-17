@@ -448,6 +448,31 @@ def enable_post_pool_sync_bn_(model: nn.Module, exact_names=("bn",), enabled: bo
     return count
 
 
+def enable_sync_bn_(model: nn.Module, mode: str = "1d", enabled: bool = True) -> int:
+    """Enable differentiable cross-GPU SyncBN on MaskedBatchNorm layers.
+
+    Args:
+        mode:
+            - "1d": all MaskedBatchNorm1d layers (post-ASTP bn + all 1D TCM BNs).
+            - "all": all MaskedBatchNorm1d and MaskedBatchNorm2d layers.
+            - "post_pool": legacy post-ASTP "bn" layer only.
+    """
+    if mode not in ("1d", "all", "post_pool"):
+        raise ValueError(f"Unsupported sync_bn mode: {mode!r}; expected 1d, all, or post_pool")
+    count = 0
+    for name, mod in model.named_modules():
+        if mode == "post_pool":
+            matched = isinstance(mod, MaskedBatchNorm1d) and name == "bn"
+        elif mode == "1d":
+            matched = isinstance(mod, MaskedBatchNorm1d)
+        else:
+            matched = isinstance(mod, (MaskedBatchNorm1d, MaskedBatchNorm2d))
+        if matched:
+            mod.sync_bn = bool(enabled)
+            count += 1
+    return count
+
+
 def set_bn_momentum_scale_(model: nn.Module, scale: float = 1.0) -> int:
     """Scale BN running-stat momentum across MaskedBatchNorm layers (e.g., 1/accum_steps)."""
     count = 0

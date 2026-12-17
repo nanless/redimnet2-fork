@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -63,6 +64,20 @@ SHORT_ENROLL_DURATIONS: Tuple[Tuple[str, float], ...] = (
 
 LONG_ELIGIBILITY_THRESHOLD_SEC: float = 5.0
 LONG_ELIGIBILITY_MIN_RATIO: float = 0.90
+LOW_N_POS_THRESHOLD: int = 50
+
+THREED_VARLEN_DURATIONS: Tuple[Tuple[str, float], ...] = (
+    ("0.25s", 0.25),
+    ("0.35s", 0.35),
+    ("0.5s", 0.5),
+    ("1.0s", 1.0),
+    ("1.5s", 1.5),
+    ("2.0s", 2.0),
+    ("3.0s", 3.0),
+    ("3.5s", 3.5),
+    ("5.0s", 5.0),
+    ("8.0s", 8.0),
+)
 
 NATURAL_ACTIVE_BINS: Tuple[Tuple[str, float, float], ...] = (
     ("<0.5s", 0.0, 0.5),
@@ -320,13 +335,114 @@ def apply_rtc_zero_pad_50pct(
     return np.ascontiguousarray(out, dtype=np.float32)
 
 
-def apply_whisper_attenuation(wav: np.ndarray, gain_db: float = -15.0) -> np.ndarray:
-    """Attenuate waveform by gain_db (default -15 dB for classroom whisper stress)."""
+def _synthesize_pink_room_noise(n: int, sr: int, rng: np.random.RandomState) -> np.ndarray:
+    """Synthesize deterministic pink + classroom-tone ambient noise normalized to unit RMS."""
+    if n <= 0:
+        return np.zeros(0, dtype=np.float32)
+    white = rng.randn(n).astype(np.float64)
+    if n < 8:
+        rms = float(np.sqrt(np.mean(white ** 2))) + 1e-12
+        return (white / rms).astype(np.float32)
+    spec = np.fft.rfft(white)
+    freqs = np.fft.rfftfreq(n, d=1.0 / float(max(sr, 1)))
+    # Pink 1/sqrt(f + f0) spectrum with gentle room high-frequency rolloff above ~4.5 kHz
+    pink = 1.0 / np.sqrt(freqs + 60.0)
+    room_lp = 1.0 / np.sqrt(1.0 + (freqs / 4500.0) ** 4)
+    shaped = spec * pink * room_lp
+    shaped[0] = 0.0  # zero DC
+    noise = np.fft.irfft(shaped, n=n)
+    noise -= float(np.mean(noise))
+    rms = float(np.sqrt(np.mean(noise ** 2))) + 1e-12
+    return (noise / rms).astype(np.float32)
+
+
+def apply_whisper_attenuation(
+    wav: np.ndarray,
+    gain_db: float = -15.0,
+    sr: int = 16000,
+    ambient_floor_dbfs: float = -44.0,
+    spectral_tilt_alpha: float = 0.72,
+    tilt_blend: float = 0.65,
+    breath_noise_ratio: float = 0.08,
+    seed: int = 0,
+) -> np.ndarray:
+    """Apply true physical low-SNR classroom whisper degradation (NOT a pure scalar No-Op).
+
+    Pure scalar multiplication (`0.1778 * x`) is exactly canceled by ReDimNet2's input
+    `NormalizeAudio` + CMN (`mean_cos_vs_clean == 1.0000`). To model genuine soft/whispered
+    classroom speech at `-15 dB` relative to normal volume, we combine:
+      1. Mild whisper spectral tilt (first-order low-frequency/F0 attenuation + breathy emphasis).
+      2. Subtle speech-envelope-modulated breathy aspiration noise.
+      3. Speech attenuation by `gain_db` (default `-15 dB`, factor `0.1778`).
+      4. Addition of a fixed absolute classroom ambient pink+room noise floor calibrated to
+         `ambient_floor_dbfs` (default `-44 dBFS`, yielding ~0 to +5 dB SNR on typical `-27 dBFS`
+         classroom child speech — a real 15 dB SNR drop vs clean).
+    """
     arr = np.asarray(wav, dtype=np.float32)
     if arr.ndim > 1:
         arr = arr.mean(axis=-1)
-    scale = float(10.0 ** (gain_db / 20.0))
-    return np.ascontiguousarray(arr * scale, dtype=np.float32)
+    n = len(arr)
+    if n == 0:
+        return np.ascontiguousarray(arr, dtype=np.float32)
+
+    rng = np.random.RandomState(int(seed) & 0x7FFFFFFF)
+    orig_rms = float(np.sqrt(np.mean(arr.astype(np.float64) ** 2)))
+
+    # 1. Mild whisper spectral tilt (gentle low-frequency / F0 attenuation)
+    if n >= 2 and spectral_tilt_alpha > 0.0 and tilt_blend > 0.0:
+        pre = np.empty(n, dtype=np.float32)
+        pre[0] = arr[0]
+        pre[1:] = arr[1:] - float(spectral_tilt_alpha) * arr[:-1]
+        pre_rms = float(np.sqrt(np.mean(pre.astype(np.float64) ** 2)))
+        if pre_rms > 1e-12 and orig_rms > 1e-12:
+            pre = pre * np.float32(orig_rms / pre_rms)
+        w_blend = float(np.clip(tilt_blend, 0.0, 1.0))
+        tilted = w_blend * pre + (1.0 - w_blend) * arr
+    else:
+        tilted = arr.copy()
+
+    # 2. Mild envelope-modulated breathy aspiration noise (high-passed white noise)
+    if n >= 4 and breath_noise_ratio > 0.0 and orig_rms > 1e-12:
+        win = max(1, int(round(0.020 * sr)))
+        env = np.abs(arr)
+        if win > 1 and n >= win:
+            kernel = np.ones(win, dtype=np.float32) / float(win)
+            env = np.convolve(env, kernel, mode="same")
+        raw_b = rng.randn(n).astype(np.float32)
+        hp_b = np.empty_like(raw_b)
+        hp_b[0] = raw_b[0]
+        hp_b[1:] = raw_b[1:] - 0.85 * raw_b[:-1]
+        breath = hp_b * env
+        b_rms = float(np.sqrt(np.mean(breath.astype(np.float64) ** 2)))
+        if b_rms > 1e-12:
+            tilted = tilted + breath * np.float32(float(breath_noise_ratio) * orig_rms / b_rms)
+
+    # Restore exact pre-attenuation speech RMS, then attenuate by gain_db
+    tilted_rms = float(np.sqrt(np.mean(tilted.astype(np.float64) ** 2)))
+    if tilted_rms > 1e-12 and orig_rms > 1e-12:
+        tilted = tilted * np.float32(orig_rms / tilted_rms)
+    scale = float(10.0 ** (float(gain_db) / 20.0))
+    attenuated_speech = tilted * np.float32(scale)
+
+    # 3. Fixed absolute classroom ambient pink+room noise floor
+    floor_rms = float(10.0 ** (float(ambient_floor_dbfs) / 20.0))
+    ambient = _synthesize_pink_room_noise(n, sr=sr, rng=rng) * np.float32(floor_rms)
+    out = np.clip(attenuated_speech + ambient, -1.0, 1.0)
+    return np.ascontiguousarray(out, dtype=np.float32)
+
+
+def assert_stress_transform_not_noop(
+    mean_cos_vs_clean: float,
+    max_cos_threshold: float = 0.995,
+    transform_name: str = "whisper_minus15db",
+) -> None:
+    """Diagnostic guard asserting a stress transform materially perturbs embeddings."""
+    val = float(mean_cos_vs_clean)
+    if not math.isfinite(val) or val >= float(max_cos_threshold):
+        raise RuntimeError(
+            f"Stress transform {transform_name!r} failed No-Op guard: "
+            f"mean_cos_vs_clean={val:.6f} >= {float(max_cos_threshold):.6f}"
+        )
 
 
 def build_concatenated_long_clips(
@@ -396,12 +512,15 @@ def filter_eligible_trials(
     """
     n_tot = len(trials)
     if target_sec is None or float(target_sec) < float(min_target_sec_for_filter):
+        max_dur = max((float(v) for v in durations.values()), default=0.0) if durations else 0.0
         return list(trials), {
             "eligible_trials": n_tot,
             "total_trials": n_tot,
             "filtered_out": 0,
             "eligibility_applied": False,
             "min_required_sec": 0.0,
+            "max_dataset_dur_sec": round(max_dur, 4),
+            "status": "ok" if n_tot > 0 else "empty",
         }
 
     min_req = float(target_sec) * float(min_ratio)
@@ -412,12 +531,27 @@ def filter_eligible_trials(
         if check_test and durations.get(k2, 0.0) < min_req:
             continue
         kept.append((lab, k1, k2))
+    max_dur = 0.0
+    if durations:
+        cand_keys = [k2 for _, _, k2 in trials if k2 in durations] if check_test else list(durations.keys())
+        if cand_keys:
+            max_dur = max(float(durations[k]) for k in cand_keys)
+        else:
+            max_dur = max(float(v) for v in durations.values())
+    if len(kept) == 0 and n_tot > 0 and max_dur > 0.0 and min_req > max_dur:
+        status = f"not_applicable_max_dur_{int(round(max_dur))}s"
+    elif len(kept) == 0:
+        status = "empty"
+    else:
+        status = "ok"
     return kept, {
         "eligible_trials": len(kept),
         "total_trials": n_tot,
         "filtered_out": n_tot - len(kept),
         "eligibility_applied": True,
         "min_required_sec": round(min_req, 4),
+        "max_dataset_dur_sec": round(max_dur, 4),
+        "status": status,
     }
 
 
@@ -552,16 +686,58 @@ def _metrics_from_roc(
     return out
 
 
+def wilson_ci_95(k: float, n: int, z: float = 1.959963984540054) -> Tuple[float, float]:
+    """Return 95% Wilson score confidence interval (lo_pct, hi_pct) in [0.0, 100.0]."""
+    if n <= 0 or not math.isfinite(float(k)):
+        return float("nan"), float("nan")
+    p = max(0.0, min(1.0, float(k) / float(n)))
+    z2 = z * z
+    denom = 1.0 + z2 / float(n)
+    center = (p + z2 / (2.0 * float(n))) / denom
+    half = (z * math.sqrt((p * (1.0 - p) + z2 / (4.0 * float(n))) / float(n))) / denom
+    return round(max(0.0, center - half) * 100.0, 4), round(min(1.0, center + half) * 100.0, 4)
+
+
+def bootstrap_eer_ci_95(
+    labels: np.ndarray,
+    scores: np.ndarray,
+    n_boot: int = 200,
+    seed: int = 20261217,
+) -> Tuple[float, float]:
+    """Stratified bootstrap 95% CI (lo_pct, hi_pct) for EER."""
+    y = np.asarray(labels, dtype=np.int32).reshape(-1)
+    s = np.asarray(scores, dtype=np.float64).reshape(-1)
+    pos = s[y == 1]
+    neg = s[y == 0]
+    if pos.size < 2 or neg.size < 2:
+        return float("nan"), float("nan")
+    rng = np.random.RandomState(int(seed) & 0x7FFFFFFF)
+    eers: List[float] = []
+    for _ in range(int(n_boot)):
+        bp = pos[rng.randint(0, pos.size, size=pos.size)]
+        bn = neg[rng.randint(0, neg.size, size=neg.size)]
+        by = np.concatenate([np.ones(pos.size, dtype=np.int32), np.zeros(neg.size, dtype=np.int32)])
+        bs = np.concatenate([bp, bn])
+        fpr, tpr, _ = roc_curve(by, bs, pos_label=1)
+        eer = float(brentq(lambda x: 1.0 - x - interp1d(fpr, tpr)(x), 0.0, 1.0)) * 100.0
+        eers.append(eer)
+    return round(float(np.percentile(eers, 2.5)), 4), round(float(np.percentile(eers, 97.5)), 4)
+
+
 def compute_metrics_with_tau(
     labels: np.ndarray,
     scores: np.ndarray,
     ref_thresh: Optional[float] = None,
-) -> Dict[str, float]:
-    """Compute full verification metrics (including tau_far1) from labels and scores."""
+    compute_bootstrap_ci: bool = False,
+) -> Dict[str, object]:
+    """Compute full verification metrics (including tau_far1, n_pos/n_neg, 95% CIs, low_n_warning)."""
     y = np.asarray(labels, dtype=np.int32)
     s = np.asarray(scores, dtype=np.float64)
-    if y.size == 0 or np.all(y == 0) or np.all(y == 1):
-        out = {
+    n_pos = int(np.sum(y == 1))
+    n_neg = int(np.sum(y == 0))
+    low_n_warn = bool(n_pos < LOW_N_POS_THRESHOLD)
+    if y.size == 0 or n_pos == 0 or n_neg == 0:
+        out: Dict[str, object] = {
             "eer": float("nan"),
             "eer_thresh": float("nan"),
             "minDCF05": float("nan"),
@@ -569,12 +745,37 @@ def compute_metrics_with_tau(
             "far_at_tar95": float("nan"),
             "frr_at_far1": float("nan"),
             "tau_far1": float("nan"),
+            "n_pos": n_pos,
+            "n_neg": n_neg,
+            "low_n_warning": low_n_warn,
+            "eer_ci95_lo": float("nan"),
+            "eer_ci95_hi": float("nan"),
+            "far_at_tar95_ci95_lo": float("nan"),
+            "far_at_tar95_ci95_hi": float("nan"),
+            "frr_at_far1_ci95_lo": float("nan"),
+            "frr_at_far1_ci95_hi": float("nan"),
         }
         if ref_thresh is not None:
             out["abs_delta_tau"] = float("nan")
         return out
     fpr, tpr, thresholds = roc_curve(y, s, pos_label=1)
-    return _metrics_from_roc(fpr, tpr, thresholds, ref_thresh=ref_thresh)
+    out = dict(_metrics_from_roc(fpr, tpr, thresholds, ref_thresh=ref_thresh))
+    out["n_pos"] = n_pos
+    out["n_neg"] = n_neg
+    out["low_n_warning"] = low_n_warn
+    if compute_bootstrap_ci and n_pos <= 5000 and (n_pos + n_neg) <= 200_000:
+        eer_lo, eer_hi = bootstrap_eer_ci_95(y, s)
+    else:
+        eer_lo, eer_hi = wilson_ci_95((float(out["eer"]) / 100.0) * n_pos, n_pos)
+    far95_lo, far95_hi = wilson_ci_95((float(out["far_at_tar95"]) / 100.0) * n_neg, n_neg)
+    frr1_lo, frr1_hi = wilson_ci_95((float(out["frr_at_far1"]) / 100.0) * n_pos, n_pos)
+    out["eer_ci95_lo"] = eer_lo
+    out["eer_ci95_hi"] = eer_hi
+    out["far_at_tar95_ci95_lo"] = far95_lo
+    out["far_at_tar95_ci95_hi"] = far95_hi
+    out["frr_at_far1_ci95_lo"] = frr1_lo
+    out["frr_at_far1_ci95_hi"] = frr1_hi
+    return out
 
 
 def score_pooled_varlen(
@@ -658,11 +859,14 @@ def score_pooled_varlen(
             "n_trials": n_tr,
             "n_pos": n_p,
             "n_neg": n_n,
+            "low_n_warning": bool(n_p < LOW_N_POS_THRESHOLD),
             "frr_at_global_eer": frr_eer,
             "far_at_global_eer": far_eer,
             "frr_at_global_far1": frr_f1,
             "far_at_global_far1": far_f1,
             "bucket_eer_pct": bm["eer"],
+            "bucket_eer_ci95_lo": bm.get("eer_ci95_lo", float("nan")),
+            "bucket_eer_ci95_hi": bm.get("eer_ci95_hi", float("nan")),
             "bucket_tau_eer": bm["eer_thresh"],
         }
 
@@ -1085,6 +1289,11 @@ def evaluate_nf_0913_classroom(
         arm_res: Dict[str, object] = {
             "n_student": len(pos_scores),
             "n_nonstudent": len(neg_scores),
+            "n_pos": len(pos_scores),
+            "n_neg": len(neg_scores),
+            "low_n_warning": bool(len(pos_scores) < LOW_N_POS_THRESHOLD),
+            "eer_ci95_lo": m.get("eer_ci95_lo", float("nan")),
+            "eer_ci95_hi": m.get("eer_ci95_hi", float("nan")),
             "n_excluded_audit": n_excluded,
             "auc": auc,
             "eer_pct": m["eer"],
@@ -1182,6 +1391,24 @@ def load_nf_0928_classroom(root_0928: Path = NF_0928_ROOT) -> Dict[str, object]:
     return {"available": True, "galleries": galleries, "probes": probes, "wav_map": wav_map}
 
 
+def classify_nf_0928_probe_gt(probe: Dict[str, object]) -> str:
+    """Classify an nf_0928 probe into verified_student vs contaminated/unreviewed buckets (C-P1-1)."""
+    status = str(probe.get("analysis_status") or "").strip()
+    decision = str(probe.get("decision") or "").strip()
+    llm_judge = str(probe.get("llm_judge") or "").strip()
+    if status in ("no_speech", "insufficient_speech"):
+        return "contaminated_no_speech_or_insuff"
+    if decision == "auto_accept_before_registration" or status.startswith("not_analyzed"):
+        return "unreviewed_auto_accept"
+    if status == "multi_speaker":
+        return "multi_speaker_overlap"
+    if status == "single_speaker" and decision == "accept":
+        return "verified_student"
+    if status == "single_speaker" and decision == "reject_mismatch" and llm_judge == "正确/正确":
+        return "verified_student"
+    return "unverified_reject_mismatch"
+
+
 def evaluate_nf_0928_classroom(
     spec_0928: Dict[str, object],
     embs_enroll: Dict[str, np.ndarray],
@@ -1189,7 +1416,8 @@ def evaluate_nf_0928_classroom(
     key_to_active_dur: Dict[str, float],
     thresholds: Sequence[float] = (0.40, 0.45),
 ) -> Dict[str, object]:
-    """Evaluate 9.28 natural-duration binned verification (incl. <0.5s & 22 short / 13 wrong-reject rescue)."""
+    """Evaluate 9.28 natural-duration binned verification with BOTH nf_0928_clean (verified student
+    positives only) and legacy nf_0928_raw (all probes, kept at top-level for backward compatibility)."""
     if not spec_0928.get("available"):
         return {"available": False}
 
@@ -1207,8 +1435,46 @@ def evaluate_nf_0928_classroom(
     if len(valid_sids) < 2:
         return {"available": False}
 
-    bin_trials: Dict[str, List[Tuple[int, str, str]]] = {lbl: [] for lbl, _, _ in NATURAL_ACTIVE_BINS}
-    bin_own_scores: Dict[str, List[float]] = {lbl: [] for lbl, _, _ in NATURAL_ACTIVE_BINS}
+    def _score_probe_subset(sub_probes: Sequence[Dict[str, object]]) -> Tuple[Dict[str, Dict[str, object]], Dict[str, object], int]:
+        b_trials: Dict[str, List[Tuple[int, str, str]]] = {lbl: [] for lbl, _, _ in NATURAL_ACTIVE_BINS}
+        b_own: Dict[str, List[float]] = {lbl: [] for lbl, _, _ in NATURAL_ACTIVE_BINS}
+        for pr in sub_probes:
+            sid = pr["session_id"]
+            k = pr["key"]
+            if sid not in centroids or k not in embs_test:
+                continue
+            act_dur = key_to_active_dur.get(k, 0.0)
+            b_lbl = assign_natural_duration_bin(act_dur)
+            own_sc = float(np.dot(centroids[sid], embs_test[k]))
+            b_own[b_lbl].append(own_sc)
+            for cand_sid in valid_sids:
+                b_trials[b_lbl].append((1 if cand_sid == sid else 0, cand_sid, k))
+
+        b_scores: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+        p_bin: Dict[str, Dict[str, object]] = {}
+        for lbl, _, _ in NATURAL_ACTIVE_BINS:
+            sc, lb = compute_scores_for_trials(b_trials[lbl], centroids, embs_test)
+            b_scores[lbl] = (sc, lb)
+            m = compute_metrics_with_tau(lb, sc)
+            m.pop("tau_far1", None)
+            own = b_own[lbl]
+            row: Dict[str, object] = {
+                "n_clips": len(own),
+                "n_trials": int(lb.size),
+                "mean_own_score": round(float(np.mean(own)), 6) if own else float("nan"),
+                **m,
+            }
+            for thr in thresholds:
+                tag = f"{int(round(thr * 100)):03d}"
+                row[f"pass_rate_at_{tag}_pct"] = (
+                    round(100.0 * sum(x >= thr for x in own) / len(own), 4) if own else float("nan")
+                )
+            p_bin[lbl] = row
+        return p_bin, score_pooled_varlen(b_scores), sum(len(v) for v in b_own.values())
+
+    clean_probes: List[Dict[str, object]] = []
+    gt_counts_all: Dict[str, int] = defaultdict(int)
+    gt_counts_lt05: Dict[str, int] = defaultdict(int)
     insuff_scores: List[float] = []
     rej_correct_scores: List[float] = []
 
@@ -1218,37 +1484,21 @@ def evaluate_nf_0928_classroom(
         if sid not in centroids or k not in embs_test:
             continue
         act_dur = key_to_active_dur.get(k, 0.0)
-        b_lbl = assign_natural_duration_bin(act_dur)
-        own_sc = float(np.dot(centroids[sid], embs_test[k]))
-        bin_own_scores[b_lbl].append(own_sc)
-        for cand_sid in valid_sids:
-            bin_trials[b_lbl].append((1 if cand_sid == sid else 0, cand_sid, k))
+        cat = classify_nf_0928_probe_gt(pr)
+        gt_counts_all[cat] += 1
+        if act_dur < 0.5:
+            gt_counts_lt05[cat] += 1
+        if cat == "verified_student":
+            clean_probes.append(pr)
 
+        own_sc = float(np.dot(centroids[sid], embs_test[k]))
         if pr["analysis_status"] == "insufficient_speech":
             insuff_scores.append(own_sc)
         if pr["decision"] == "reject_mismatch" and pr["llm_judge"] == "正确/正确":
             rej_correct_scores.append(own_sc)
 
-    bucket_scores: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
-    per_bin: Dict[str, Dict[str, object]] = {}
-    for lbl, _, _ in NATURAL_ACTIVE_BINS:
-        sc, lb = compute_scores_for_trials(bin_trials[lbl], centroids, embs_test)
-        bucket_scores[lbl] = (sc, lb)
-        m = compute_metrics_with_tau(lb, sc)
-        m.pop("tau_far1", None)
-        own = bin_own_scores[lbl]
-        row: Dict[str, object] = {
-            "n_clips": len(own),
-            "n_trials": int(lb.size),
-            "mean_own_score": round(float(np.mean(own)), 6) if own else float("nan"),
-            **m,
-        }
-        for thr in thresholds:
-            tag = f"{int(round(thr * 100)):03d}"
-            row[f"pass_rate_at_{tag}_pct"] = (
-                round(100.0 * sum(x >= thr for x in own) / len(own), 4) if own else float("nan")
-            )
-        per_bin[lbl] = row
+    raw_per_bin, raw_pooled, raw_n = _score_probe_subset(probes)
+    clean_per_bin, clean_pooled, clean_n = _score_probe_subset(clean_probes)
 
     def _rescue_summary(vals: List[float]) -> Dict[str, object]:
         res: Dict[str, object] = {
@@ -1266,12 +1516,105 @@ def evaluate_nf_0928_classroom(
     return {
         "available": True,
         "n_sessions": len(valid_sids),
-        "n_probes": sum(len(v) for v in bin_own_scores.values()),
-        "per_active_bin": per_bin,
-        "pooled_cross_session": score_pooled_varlen(bucket_scores),
+        "n_probes": raw_n,
+        "per_active_bin": raw_per_bin,
+        "pooled_cross_session": raw_pooled,
+        "nf_0928_raw": {
+            "n_probes": raw_n,
+            "per_active_bin": raw_per_bin,
+            "pooled_cross_session": raw_pooled,
+        },
+        "nf_0928_clean": {
+            "n_probes": clean_n,
+            "per_active_bin": clean_per_bin,
+            "pooled_cross_session": clean_pooled,
+        },
+        "probe_gt_breakdown": {
+            "all": dict(gt_counts_all),
+            "lt_0.5s": dict(gt_counts_lt05),
+        },
         "insufficient_speech_rescue": _rescue_summary(insuff_scores),
         "reject_correct_rescue": _rescue_summary(rej_correct_scores),
     }
+
+
+# ---------------------------------------------------------------------------
+# C-P1-2: 50kids Clean vs Dirty / Language Subset Partitioning
+# ---------------------------------------------------------------------------
+def classify_50kids_clip_quality(wav_path: Path) -> Dict[str, object]:
+    """Classify a 50kids test clip via its companion *_student_content.txt metadata."""
+    p = Path(wav_path)
+    txt_p = p.with_name(p.stem + "_student_content.txt")
+    txt = txt_p.read_text(encoding="utf-8", errors="ignore").strip() if txt_p.exists() else ""
+    low = txt.lower()
+    if low in ("", "nan", "none", "null"):
+        return {"content_category": "nan_or_empty", "is_clean": False, "text": txt}
+    has_zh = bool(re.search(r"[一-鿿]", txt))
+    has_en = bool(re.search(r"[A-Za-z]", txt))
+    has_digit = bool(re.search(r"[0-9]", txt))
+    if has_zh and has_en:
+        cat = "code_switch"
+        is_clean = True
+    elif has_en:
+        cat = "en_only"
+        is_clean = True
+    elif has_zh:
+        cat = "zh_only"
+        is_clean = True
+    elif has_digit:
+        cat = "digits_valid"
+        is_clean = True
+    else:
+        cat = "punct_only"
+        is_clean = False
+    return {"content_category": cat, "is_clean": is_clean, "text": txt}
+
+
+def partition_50kids_trials(
+    trials: Sequence[Tuple[int, str, str]],
+    test_map: Dict[str, Path],
+    active_durs: Optional[Dict[str, float]] = None,
+    min_clean_active_sec: float = 0.25,
+) -> Tuple[Dict[str, List[Tuple[int, str, str]]], Dict[str, int]]:
+    """Split 50kids trials into 50kids_full, 50kids_clean, language slices, and 50kids_dirty_or_nan."""
+    key_meta: Dict[str, Dict[str, object]] = {}
+    clip_counts: Dict[str, int] = defaultdict(int)
+    for k, wav_p in test_map.items():
+        info = classify_50kids_clip_quality(wav_p)
+        act_ok = True
+        if active_durs is not None and k in active_durs:
+            act_ok = float(active_durs[k]) >= float(min_clean_active_sec)
+        is_clean = bool(info["is_clean"]) and act_ok
+        cat = str(info["content_category"])
+        key_meta[k] = {"is_clean": is_clean, "cat": cat, "act_ok": act_ok}
+        clip_counts["full"] += 1
+        clip_counts["clean" if is_clean else "dirty_or_nan"] += 1
+        clip_counts[f"cat_{cat}"] += 1
+
+    subsets: Dict[str, List[Tuple[int, str, str]]] = {
+        "50kids_full": list(trials),
+        "50kids_clean": [],
+        "50kids_en_only": [],
+        "50kids_zh_only": [],
+        "50kids_code_switch": [],
+        "50kids_dirty_or_nan": [],
+    }
+    for tr in trials:
+        k2 = tr[2]
+        m = key_meta.get(k2)
+        if m is None:
+            continue
+        if m["is_clean"]:
+            subsets["50kids_clean"].append(tr)
+            if m["cat"] == "en_only":
+                subsets["50kids_en_only"].append(tr)
+            elif m["cat"] == "zh_only":
+                subsets["50kids_zh_only"].append(tr)
+            elif m["cat"] == "code_switch":
+                subsets["50kids_code_switch"].append(tr)
+        else:
+            subsets["50kids_dirty_or_nan"].append(tr)
+    return subsets, dict(clip_counts)
 
 
 # ---------------------------------------------------------------------------

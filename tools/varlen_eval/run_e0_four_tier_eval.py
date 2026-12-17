@@ -75,10 +75,13 @@ from tools.varlen_eval.varlen_benchmark_suite import (
     SAMROMUR_ROOT,
     SHORT_ENROLL_DURATIONS,
     SYMMETRIC_DURATIONS,
+    THREED_VARLEN_DURATIONS,
     VARLEN_9PT_DURATIONS,
     ShrinkZCACalibrator,
     apply_rtc_zero_pad_50pct,
     apply_whisper_attenuation,
+    assert_stress_transform_not_noop,
+    partition_50kids_trials,
     build_concatenated_long_clips,
     compute_scores_for_trials,
     crop_vad_phrase,
@@ -120,17 +123,22 @@ DEFAULT_CFG = Path("/root/group-shared/voiceprint/artifacts/redimnet2/varlen_v2_
 
 def load_b6_any_checkpoint(ckpt_path: Path, cfg_path: Path, device: torch.device) -> ReDimNet2Wrap:
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-    if isinstance(ckpt, dict) and "model_config" in ckpt and "state_dict" in ckpt:
+    if isinstance(ckpt, dict) and isinstance(ckpt.get("model_config"), dict):
         model = ReDimNet2Wrap(**ckpt["model_config"])
-        sd = ckpt["state_dict"]
     else:
         with open(cfg_path, "r", encoding="utf-8") as f:
             cfg = yaml.safe_load(f)
         model = ReDimNet2Wrap(**cfg["model_args"])
-        raw = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
-        sd = {k.replace("backbone.", "", 1): v for k, v in raw.items() if k.startswith("backbone.")}
-        if not sd:
-            sd = raw
+    if isinstance(ckpt, dict) and "state_dict" in ckpt:
+        raw = ckpt["state_dict"]
+    elif isinstance(ckpt, dict) and "model" in ckpt:
+        raw = ckpt["model"]
+    else:
+        raw = ckpt
+    if any(k.startswith("backbone.backbone.") for k in raw):
+        sd = {k[len("backbone."):]: v for k, v in raw.items() if k.startswith("backbone.")}
+    else:
+        sd = {k: v for k, v in raw.items() if not k.startswith("projection.")}
     res = model.load_state_dict(sd, strict=True)
     assert not res.missing_keys and not res.unexpected_keys, f"Key mismatch: {res}"
     return model.eval().to(device)
@@ -214,7 +222,8 @@ def _apply_crop_mode(
         seed = int.from_bytes(hashlib.sha256(key.encode("utf-8")).digest()[:4], "big")
         out = apply_rtc_zero_pad_50pct(wav, sr=sr, seed=seed)
     elif crop_mode == "whisper_minus15db":
-        out = apply_whisper_attenuation(wav, gain_db=-15.0)
+        seed = int.from_bytes(hashlib.sha256(f"whisper:{key}".encode("utf-8")).digest()[:4], "big")
+        out = apply_whisper_attenuation(wav, gain_db=-15.0, sr=sr, seed=seed)
     else:
         out = energy_onset_crop(wav, crop_sec, sr=sr)
     arr = np.ascontiguousarray(out, dtype=np.float32)
@@ -813,10 +822,34 @@ def _score_eligible_bucket(
         check_enroll=check_enroll,
         check_test=check_test,
     )
+    status = str(elig_info.get("status", "ok"))
+    if status.startswith("not_applicable_max_dur_"):
+        m: Dict[str, object] = {
+            "status": status,
+            "not_applicable": True,
+            "eer": None,
+            "eer_thresh": None,
+            "minDCF05": None,
+            "minDCF01": None,
+            "far_at_tar95": None,
+            "frr_at_far1": None,
+            "eligible_trials": 0,
+            "total_trials": int(elig_info["total_trials"]),
+            "max_dataset_dur_sec": elig_info.get("max_dataset_dur_sec"),
+            "n_pos": 0,
+            "n_neg": 0,
+            "low_n_warning": True,
+        }
+        return m, np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.int32)
     sc, lb = compute_scores_for_trials(elig_tr, embs_enroll, embs_test, enroll_groups=enroll_groups)
     m = compute_verification_metrics(lb, sc, ref_thresh=ref_thresh)
+    m["status"] = status
+    m["not_applicable"] = False
     m["eligible_trials"] = int(elig_info["eligible_trials"])
     m["total_trials"] = int(elig_info["total_trials"])
+    m["n_pos"] = int(np.sum(lb == 1))
+    m["n_neg"] = int(np.sum(lb == 0))
+    m["low_n_warning"] = bool(int(np.sum(lb == 1)) < 50)
     return m, sc, lb
 
 
@@ -837,11 +870,12 @@ def _summarize_dur_dict(durs: Dict[str, float]) -> Dict[str, float]:
 def _build_9pt_crop_specs(
     include_full: bool = True,
     cont_durs: Optional[Dict[str, float]] = None,
+    durations: Sequence[Tuple[str, float]] = VARLEN_9PT_DURATIONS,
 ) -> List[Tuple[str, str, Optional[float], Optional[Dict[str, float]], bool]]:
     specs: List[Tuple[str, str, Optional[float], Optional[Dict[str, float]], bool]] = []
     if include_full:
         specs.append(("Full", "onset", None, None, False))
-    for d_lbl, d_sec in VARLEN_9PT_DURATIONS:
+    for d_lbl, d_sec in durations:
         specs.append((f"onset::{d_lbl}", "onset", d_sec, None, True))
         specs.append((f"sustained::{d_lbl}", "sustained", d_sec, None, True))
         specs.append((f"vad_phrase::{d_lbl}", "vad_phrase", d_sec, None, True))
@@ -1088,8 +1122,12 @@ def main():
         }
 
         def _record_metric(bucket: str, key: str, m: Dict[str, object]) -> None:
-            eer_v = float(m["eer"])
-            res[bucket][key] = round(eer_v, 3) if np.isfinite(eer_v) else float("nan")
+            raw_eer = m.get("eer")
+            if m.get("not_applicable", False) or raw_eer is None:
+                res[bucket][key] = None
+            else:
+                eer_v = float(raw_eer)
+                res[bucket][key] = round(eer_v, 3) if np.isfinite(eer_v) else float("nan")
             res["metrics_detailed"][f"{bucket}.{key}"] = m
 
         cal_store: Dict[str, object] = {}
@@ -1246,10 +1284,16 @@ def main():
             res["pooled_varlen"]["sustained"]["CN-Celeb.E"] = score_pooled_varlen(cnc_sus_pool)
             res["pooled_varlen"]["vad_phrase"]["CN-Celeb.E"] = score_pooled_varlen(cnc_vad_pool)
 
-        # --- 2c. 3D-Speaker ---
+        # --- 2c. 3D-Speaker (max_dur=4.00s: include 3.5s, mark 5.0s/8.0s as not_applicable_max_dur_4s) ---
         if t2_td_tr:
             td_crops = extract_multi_crops_ddp(
-                model, sorted(t2_td_map.items()), _build_9pt_crop_specs(include_full=True), durs_td, device, rank, world_size
+                model,
+                sorted(t2_td_map.items()),
+                _build_9pt_crop_specs(include_full=True, durations=THREED_VARLEN_DURATIONS),
+                durs_td,
+                device,
+                rank,
+                world_size,
             )
             if rank == 0:
                 e_td_full = td_crops["Full"]
@@ -1259,7 +1303,7 @@ def main():
                 td_vad_pool: Dict[str, Tuple[np.ndarray, np.ndarray]] = {"Full": (sc_tf, lb_tf)}
                 if calibrator is not None:
                     cal_store["3DSpeaker"] = {"trials": t2_td_tr, "durs": durs_td, "full": e_td_full, "sus": {}, "vad": {}}
-                for d_lbl, d_sec in VARLEN_9PT_DURATIONS:
+                for d_lbl, d_sec in THREED_VARLEN_DURATIONS:
                     e_on = td_crops[f"onset::{d_lbl}"]
                     e_su = td_crops[f"sustained::{d_lbl}"]
                     e_vp = td_crops[f"vad_phrase::{d_lbl}"]
@@ -1269,8 +1313,10 @@ def main():
                     _record_metric("tier2_short", f"3DSpk_Fullx{d_lbl}", m_on)
                     _record_metric("tier2_short_sustained", f"3DSpk_Fullx{d_lbl}", m_su)
                     _record_metric("tier2_short_vad_phrase", f"3DSpk_Fullx{d_lbl}", m_vp)
-                    td_sus_pool[d_lbl] = (sc_su, lb_su)
-                    td_vad_pool[d_lbl] = (sc_vp, lb_vp)
+                    if not m_su.get("not_applicable", False):
+                        td_sus_pool[d_lbl] = (sc_su, lb_su)
+                    if not m_vp.get("not_applicable", False):
+                        td_vad_pool[d_lbl] = (sc_vp, lb_vp)
                     if calibrator is not None:
                         cal_store["3DSpeaker"]["sus"][d_lbl] = e_su
                         cal_store["3DSpeaker"]["vad"][d_lbl] = e_vp
@@ -1458,6 +1504,26 @@ def main():
                 res["natural_duration"]["50kids"] = score_natural_duration_bins(
                     t4_50kids_tr, e_50_en, e_50_te_full, active_durs_50_te, enroll_groups=t4_50kids_groups, bin_side="test"
                 )
+                k50_subsets, k50_clip_counts = partition_50kids_trials(
+                    t4_50kids_tr, t4_50kids_test_map, active_durs=active_durs_50_te, min_clean_active_sec=0.25
+                )
+                sub_metrics: Dict[str, object] = {"clip_counts": k50_clip_counts}
+                for sub_name, sub_tr in k50_subsets.items():
+                    if sub_tr:
+                        ms = score_trials_detailed(
+                            sub_tr, e_50_en, e_50_te_full, enroll_groups=t4_50kids_groups, ref_thresh=t4_full_tau
+                        )
+                        ms["n_trials"] = len(sub_tr)
+                        ms["n_pos"] = sum(1 for lab, _, _ in sub_tr if lab == 1)
+                        ms["n_neg"] = len(sub_tr) - ms["n_pos"]
+                        ms["low_n_warning"] = bool(ms["n_pos"] < 50)
+                        sub_metrics[sub_name] = ms
+                res["tier4_50kids_subsets"] = sub_metrics
+                if k50_subsets.get("50kids_clean"):
+                    res["natural_duration"]["50kids_clean"] = score_natural_duration_bins(
+                        k50_subsets["50kids_clean"], e_50_en, e_50_te_full, active_durs_50_te,
+                        enroll_groups=t4_50kids_groups, bin_side="test",
+                    )
 
                 # Topology (b): Short_Enroll (1.0s / 2.0s) x VarLen_Test on 50kids
                 for en_lbl, _ in SHORT_ENROLL_DURATIONS:
@@ -1514,8 +1580,12 @@ def main():
                         if clean_50kids_eer is not None and np.isfinite(m_s["eer"])
                         else float("nan")
                     )
-                    m_s["mean_cos_vs_clean"] = round(float(np.mean(cos_vs_clean)), 6) if cos_vs_clean else float("nan")
+                    mean_cos_val = float(np.mean(cos_vs_clean)) if cos_vs_clean else float("nan")
+                    m_s["mean_cos_vs_clean"] = round(mean_cos_val, 6) if cos_vs_clean else float("nan")
                     m_s["p05_cos_vs_clean"] = round(float(np.percentile(cos_vs_clean, 5)), 6) if cos_vs_clean else float("nan")
+                    if len(cos_vs_clean) >= 5:
+                        assert_stress_transform_not_noop(mean_cos_val, max_cos_threshold=0.995, transform_name=s_name)
+                        m_s["noop_check_passed"] = True
                     stress_out[s_name] = m_s
 
                 cos_16s_list: List[float] = []
@@ -1631,8 +1701,9 @@ def main():
                     for d_lbl, d_sec in VARLEN_9PT_DURATIONS:
                         if d_lbl in entry[mode_k]:
                             te_c = calibrator.transform_dict(entry[mode_k][d_lbl])
-                            _, sc_b, lb_b = _score_eligible_bucket(tr_c, durs_c, d_sec, en_c, te_c, enroll_groups=grps_c)
-                            p_dict[d_lbl] = (sc_b, lb_b)
+                            m_b, sc_b, lb_b = _score_eligible_bucket(tr_c, durs_c, d_sec, en_c, te_c, enroll_groups=grps_c)
+                            if not m_b.get("not_applicable", False):
+                                p_dict[d_lbl] = (sc_b, lb_b)
                     cal_res["pooled_varlen"][pool_k][ds_name] = score_pooled_varlen(p_dict)
 
             if spec_0913.get("available") and e_913_raw:

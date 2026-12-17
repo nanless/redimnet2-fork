@@ -52,17 +52,63 @@ def sha256_file(p: Path) -> str:
     return h.hexdigest()
 
 
+def collect_elem_forbidden_sets(
+    bench_dir: Path = ELEM_BENCH_DIR,
+) -> Tuple[set, set, set]:
+    """Read Elem-CrossLesson .parquet manifests and return (forbidden_paths, forbidden_real_paths, forbidden_uids)."""
+    import pyarrow.parquet as pq
+
+    forbidden_paths: set = set()
+    forbidden_real_paths: set = set()
+    forbidden_uids: set = set()
+    parquet_names = (
+        "track_a_enroll.parquet",
+        "track_a_test.parquet",
+        "track_b_enroll.parquet",
+        "track_b_test.parquet",
+        "track_c_parent.parquet",
+        "track_c_echo.parquet",
+    )
+    for pq_name in parquet_names:
+        p = Path(bench_dir) / pq_name
+        if not p.exists():
+            continue
+        tbl = pq.read_table(str(p))
+        cols = set(tbl.column_names)
+        for col in ("audio_path", "real_path"):
+            if col in cols:
+                for val in tbl[col].to_pylist():
+                    if isinstance(val, str) and val.strip().startswith("/"):
+                        s = val.strip()
+                        forbidden_paths.add(s)
+                        forbidden_real_paths.add(os.path.realpath(s))
+        if "student_id" in cols:
+            for val in tbl["student_id"].to_pylist():
+                if val is not None and str(val).strip():
+                    forbidden_uids.add(str(val).strip())
+
+    assert len(forbidden_paths) > 0, (
+        f"Zero-leak guard failed: forbidden_paths is empty! Check parquet manifests in {bench_dir}"
+    )
+    assert len(forbidden_uids) > 0, (
+        f"Zero-leak guard failed: forbidden_uids is empty! Check parquet manifests in {bench_dir}"
+    )
+    return forbidden_paths, forbidden_real_paths, forbidden_uids
+
+
+def _normalize_speaker_uid_tokens(spk: str) -> set:
+    s = str(spk).strip()
+    toks = {s}
+    if s.startswith("ELEM_"):
+        toks.add(s[5:])
+    if "_" in s:
+        toks.add(s.split("_")[-1])
+    return toks
+
+
 def sample_zero_leak_cohort(seed: int = 20261216) -> Tuple[List[Tuple[str, Path]], List[str], Dict[str, int]]:
-    # Collect forbidden speaker/path tokens from all eval sets
-    forbidden_paths = set()
-    for csv_name in ("track_a_enroll.csv", "track_a_test.csv", "track_b_enroll.csv", "track_b_test.csv",
-                     "track_c_parent_impostors.csv", "track_c_echo_impostors.csv"):
-        p = ELEM_BENCH_DIR / csv_name
-        if p.exists():
-            for line in p.read_text(encoding="utf-8").splitlines()[1:]:
-                for tok in line.split(","):
-                    if tok.startswith("/"):
-                        forbidden_paths.add(tok.strip())
+    # Collect forbidden speaker/path tokens from all Elem-CrossLesson .parquet eval manifests
+    forbidden_paths, forbidden_real_paths, forbidden_uids = collect_elem_forbidden_sets(ELEM_BENCH_DIR)
 
     with ipc.open_file(str(ARROW_PATH)) as reader:
         tbl = reader.read_all()
@@ -88,7 +134,9 @@ def sample_zero_leak_cohort(seed: int = 20261216) -> Tuple[List[Tuple[str, Path]
             continue
         if tr != 1 or dur < 2000 or dur > 10000:
             continue
-        if ap in forbidden_paths:
+        if ap in forbidden_paths or os.path.realpath(ap) in forbidden_real_paths:
+            continue
+        if d == 5 and (_normalize_speaker_uid_tokens(spk) & forbidden_uids):
             continue
         # Double-guard against any test path leaks
         low = ap.lower()
@@ -120,9 +168,12 @@ def sample_zero_leak_cohort(seed: int = 20261216) -> Tuple[List[Tuple[str, Path]
         src_counts[label] = picked
         assert picked == q, f"Insufficient clips for {label}: got {picked}/{q}"
 
-    # Verify strict zero-leak
+    # Verify strict zero-leak (paths, real_paths, and speaker IDs)
+    assert len(forbidden_paths) > 0, "Zero-leak guard assertion failed: forbidden_paths empty!"
     cohort_paths = {str(p) for _, p in items}
-    assert len(cohort_paths & forbidden_paths) == 0, "LEAK DETECTED with Elem-CrossLesson-v1!"
+    cohort_real_paths = {os.path.realpath(str(p)) for _, p in items}
+    assert len(cohort_paths & forbidden_paths) == 0, "PATH LEAK DETECTED with Elem-CrossLesson-v1!"
+    assert len(cohort_real_paths & forbidden_real_paths) == 0, "REAL_PATH LEAK DETECTED with Elem-CrossLesson-v1!"
     return items, groups, src_counts
 
 

@@ -67,6 +67,37 @@ class FreqEncoder(nn.Module):
         x = x + fe
         return x
 
+
+class ZeroInitFreqEncoder(nn.Module):
+    """Learnable frequency positional encoding with zero-init residual gate.
+
+    Attached inside MaskedTo2d so stage sequential parameter keys never shift
+    when warm-starting from pretrained B6 checkpoints; exact zero at step 0,
+    broadcasts cleanly via Mul+Add in ONNX with zero dynamic Range/Tile ops.
+    """
+    mask_aware = True
+
+    def __init__(self, c: int, bins: int):
+        super().__init__()
+        self.c = int(c)
+        self.bins = int(bins)
+        pos = torch.arange(self.bins, dtype=torch.float32).unsqueeze(0)  # (1, bins)
+        dim_idx = torch.arange(self.c, dtype=torch.float32).unsqueeze(1)  # (c, 1)
+        div = torch.exp(-math.log(10000.0) * (2.0 * torch.floor(dim_idx / 2.0)) / max(1.0, float(self.c)))
+        angles = pos * div  # (c, bins)
+        pe = torch.zeros(self.c, self.bins, dtype=torch.float32)
+        pe[0::2, :] = torch.sin(angles[0::2, :])
+        if self.c > 1:
+            pe[1::2, :] = torch.cos(angles[1::2, :])
+        self.freq_emb = nn.Parameter(pe.unsqueeze(0).unsqueeze(-1) * 0.1)  # (1, c, bins, 1)
+        self.gate = nn.Parameter(torch.zeros(1, self.c, 1, 1))
+
+    def forward(self, x: torch.Tensor, mask=None):
+        out = x + self.gate * self.freq_emb
+        if mask is None:
+            return out
+        return rezero(out, mask), mask
+
 import collections
 from itertools import repeat
 from typing import Any
@@ -144,6 +175,8 @@ class ReDimNet2(nn.Module):
         return_2d_output = False,
         fm_weigthing_type = 'NC',
         use_freq_pos_enc = False,
+        freq_pos_enc_zero_init = False,
+        adaptive_tcm = False,
         compress_tconvs = True,
         stages_setup = [
             # Encoder part:
@@ -199,6 +232,8 @@ class ReDimNet2(nn.Module):
         self.dual_agg = dual_agg
         self.agg_gnorm = _parse_agg_gnorm(agg_gnorm, C, F)
         self.att_dos = {} if att_dos is None else att_dos
+        self.freq_pos_enc_zero_init = bool(freq_pos_enc_zero_init) or (use_freq_pos_enc == "zero_init")
+        self.adaptive_tcm = bool(adaptive_tcm)
 
         # Subnet stuff
         self.is_subnet = is_subnet
@@ -246,11 +281,12 @@ class ReDimNet2(nn.Module):
             _v1_partial = functools.partial(
                 TimeContextBlock1d,
                 block_type=self.block_1d_type,
+                adaptive_tcm=self.adaptive_tcm,
                 **self.att_dos,
             )
 
             def Block1d(*args, _stt_val=1, **kw):
-                return _v1_partial(*args, **kw)
+                return _v1_partial(*args, time_stride=_stt_val, **kw)
         Block2d = functools.partial(ConvBlock2d,block_type=self.block_2d_type)
 
         if self.fm_weigthing_type == 'NC':
@@ -298,9 +334,12 @@ class ReDimNet2(nn.Module):
             sft = sft * sf
             stt = stt * st
             layers.append(agg1d(N=num_feats_to_weight, requires_grad=num_feats_to_weight>1))
-            layers.append(MaskedTo2d(f=f, c=c))
-            if use_freq_pos_enc:
-                layers.append(FreqEncoder(c=c,bins=f))
+            if use_freq_pos_enc and self.freq_pos_enc_zero_init:
+                layers.append(MaskedTo2d(f=f, c=c, fpe=ZeroInitFreqEncoder(c=c, bins=f)))
+            else:
+                layers.append(MaskedTo2d(f=f, c=c))
+                if use_freq_pos_enc:
+                    layers.append(FreqEncoder(c=c,bins=f))
 
             # `MaskDownConv2d` is an `nn.Conv2d` subclass, so this layer keeps
             # its parameter name and checkpoint key.  It reduces the frame mask
@@ -517,6 +556,10 @@ class ReDimNet2Wrap(nn.Module):
         compress_tconvs = True,
         return_2d_output = False,
         use_freq_pos_enc = False,
+        freq_pos_enc_zero_init = False,
+        adaptive_tcm = False,
+        c_scale = 1.0,
+        fbank_n_mels = None,
         fm_weigthing_type = 'NC',
         stages_setup = [
             # Encoder part:
@@ -557,6 +600,12 @@ class ReDimNet2Wrap(nn.Module):
         super().__init__()
 
         self.return_all_outputs = return_all_outputs
+        if fbank_n_mels is not None:
+            F = int(fbank_n_mels)
+        if float(c_scale) != 1.0:
+            C = max(8, int(round(C * float(c_scale) / 8.0)) * 8)
+            if out_channels is not None:
+                out_channels = max(8, int(round(out_channels * float(c_scale) / 8.0)) * 8)
 
         self.backbone = ReDimNet2(
             F = F, C = C,
@@ -569,6 +618,8 @@ class ReDimNet2Wrap(nn.Module):
             compress_tconvs = compress_tconvs,
             fm_weigthing_type = fm_weigthing_type,
             use_freq_pos_enc = use_freq_pos_enc,
+            freq_pos_enc_zero_init = freq_pos_enc_zero_init,
+            adaptive_tcm = adaptive_tcm,
             stages_setup = stages_setup,
             group_divisor = group_divisor,
             dual_agg = dual_agg,

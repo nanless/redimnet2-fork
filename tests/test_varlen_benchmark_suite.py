@@ -259,10 +259,16 @@ def test_stress_transforms_and_cartesian_scorer(tmp_path):
     assert np.array_equal(w_rtc1, w_rtc2)
     assert len(w_rtc1) == 2 * len(w)
 
-    # Whisper -15 dB reduces RMS by exactly 10^(-15/20)
-    w_wh = apply_whisper_attenuation(w, gain_db=-15.0)
-    ratio = float(np.sqrt(np.mean(w_wh ** 2)) / np.sqrt(np.mean(w ** 2)))
-    assert abs(ratio - 10.0 ** (-15.0 / 20.0)) < 1e-5
+    # Whisper -15 dB applies physical low-SNR degradation (attenuation + spectral tilt + ambient floor, NOT pure scalar No-Op)
+    w_wh1 = apply_whisper_attenuation(w, gain_db=-15.0, sr=sr, seed=7)
+    w_wh2 = apply_whisper_attenuation(w, gain_db=-15.0, sr=sr, seed=7)
+    assert np.array_equal(w_wh1, w_wh2)
+    assert len(w_wh1) == len(w)
+    ratio = float(np.sqrt(np.mean(w_wh1 ** 2)) / np.sqrt(np.mean(w ** 2)))
+    assert 0.15 < ratio < 0.25
+    # Must NOT be a pure scalar copy (normalized correlation < 0.995)
+    c_norm = float(np.dot(w, w_wh1) / (np.linalg.norm(w) * np.linalg.norm(w_wh1) + 1e-12))
+    assert c_norm < 0.995
 
     # 16.0s concatenation builds exact 16.0s clips per speaker
     p1 = tmp_path / "s1_a.wav"
