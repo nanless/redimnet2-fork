@@ -4,7 +4,7 @@
 
 这篇文档回答一组问题：这个仓库里有哪些块、它们之间的依赖方向、数据从哪进哪出、哪些部分已经冻住。目标是三个月后接手的人能凭这篇文档找到文件，知道改哪个文件会影响哪条链路，不必靠目录名去猜。
 
-核对口径：2026-11-09 只读核对 `dev_a800_2gpus:/root/code/github_repos/redimnet2-fork`。**仓库状态不写死**——HEAD 与未提交改动数用 `git rev-parse --short HEAD`、`git status --porcelain | wc -l` 查，或看自动生成的 [STATUS 第 1 节](STATUS.md)。本文引用行号的地方只对当时的提交成立，改动后按函数名重新定位。没有实际读到的内容，本文标注“未验证”，不按目录名推断。
+核对口径：2026-11-09 只读核对仓库结构（当前开发机已迁至同共享盘单卡 `dev_a800_1gpus:/root/code/github_repos/redimnet2-fork`）。**仓库状态不写死**——HEAD 与未提交改动数用 `git rev-parse --short HEAD`、`git status --porcelain | wc -l` 查，或看自动生成的 [STATUS 第 1 节](STATUS.md)。本文引用行号的地方只对当时的提交成立，改动后按函数名重新定位。没有实际读到的内容，本文标注“未验证”，不按目录名推断。
 
 ---
 

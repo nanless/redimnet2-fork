@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Sequence, Tuple
 
-os.environ.setdefault("CUDA_VISIBLE_DEVICES", "1")
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
 sys.path.insert(0, "/root/code/github_repos/redimnet2-fork")
 sys.path.insert(0, "/root/code/gitlab_repos/speaker_diarize_infer")
 

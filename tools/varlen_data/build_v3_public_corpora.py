@@ -37,7 +37,7 @@ import pyarrow.parquet as pq
 import soundfile as sf
 
 # ---------------------------------------------------------------------------
-# Default paths on dev_a800_2gpus
+# Default paths on dev_a800_1gpus
 # ---------------------------------------------------------------------------
 DATA_SV = Path("/root/group-shared/voiceprint/data/speech/speaker_verification")
 DATA_SE = Path("/root/group-shared/voiceprint/data/speech/speech_enhancement")

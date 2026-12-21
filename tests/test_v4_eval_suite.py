@@ -285,3 +285,48 @@ def test_cp2_1_and_2_statistical_rigor_and_3dspk_max_dur():
     assert len(kept8) == 0 and info8["status"] == "not_applicable_max_dur_4s"
     kept35, info35 = filter_eligible_trials(tr, durs, target_sec=3.5)
     assert len(kept35) == 2 and info35["status"] == "ok"
+
+
+def test_eval_calibration_and_znorm_cli_model_spec_resolution():
+    from tools.varlen_eval.eval_calibration_and_znorm import (
+        RELEASE_DIR,
+        V4_RELEASE_DIR,
+        build_arg_parser,
+        resolve_model_specs,
+    )
+
+    ap = build_arg_parser()
+    # Default preserves V3.2 behavior
+    args_default = ap.parse_args([])
+    rdir, specs = resolve_model_specs(
+        release_dir=args_default.release_dir,
+        v4=args_default.v4,
+        model_specs=args_default.model_specs,
+    )
+    assert rdir == RELEASE_DIR
+    assert [s[0] for s in specs] == ["v32_soup_55_30_e1_15_s2", "v32_ep3"]
+
+    # --v4 preset switches cleanly to V4 release dir and matched_cohort.npz
+    args_v4 = ap.parse_args(["--v4", "--out-json", "/tmp/v4_cal.json"])
+    rdir_v4, specs_v4 = resolve_model_specs(
+        release_dir=args_v4.release_dir,
+        v4=args_v4.v4,
+        model_specs=args_v4.model_specs,
+    )
+    assert rdir_v4 == V4_RELEASE_DIR
+    assert args_v4.out_json == Path("/tmp/v4_cal.json")
+    assert [s[0] for s in specs_v4] == ["v4_b6vnext_soup_60ep4_40ep3_exactbn", "v4_b6vnext_ep4"]
+    assert specs_v4[0][2].name.endswith(".matched_cohort.npz")
+
+    # --model-specs supports custom V4/V5 runs relative to --release-dir
+    args_custom = ap.parse_args([
+        "--release-dir", "/tmp/v5_rel",
+        "--model-specs", "v5_champ=v5.pt:v5.matched_cohort.npz",
+    ])
+    rdir_c, specs_c = resolve_model_specs(
+        release_dir=args_custom.release_dir,
+        v4=args_custom.v4,
+        model_specs=args_custom.model_specs,
+    )
+    assert rdir_c == Path("/tmp/v5_rel")
+    assert specs_c == [("v5_champ", Path("/tmp/v5_rel/v5.pt"), Path("/tmp/v5_rel/v5.matched_cohort.npz"))]

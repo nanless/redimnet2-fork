@@ -84,7 +84,68 @@ from tools.varlen_eval.varlen_benchmark_suite import (
 )
 
 RELEASE_DIR = Path("/root/group-shared/voiceprint/models/a800_2gpus/redimnet2_varlen_v32")
+V4_RELEASE_DIR = Path("/root/group-shared/voiceprint/models/a800_2gpus/redimnet2_varlen_v4")
 DEFAULT_OUT_DIR = Path("/root/group-shared/voiceprint/artifacts/redimnet2/calibration_znorm_v32")
+
+
+def resolve_model_specs(
+    *,
+    release_dir: Optional[Path] = None,
+    v4: bool = False,
+    model_specs: Optional[Sequence[str]] = None,
+) -> Tuple[Path, List[Tuple[str, Path, Path]]]:
+    """Resolve (effective_release_dir, [(name, ckpt_path, cohort_npz), ...]) from CLI options.
+
+    Preserves default V3.2 behavior when no override flags are given.
+    Each ``--model-spec`` entry has format ``NAME=CKPT_PATH:COHORT_NPZ`` (paths may be
+    absolute or relative to ``release_dir``).
+    """
+    eff_release_dir = Path(release_dir) if release_dir is not None else (V4_RELEASE_DIR if v4 else RELEASE_DIR)
+    if model_specs:
+        parsed: List[Tuple[str, Path, Path]] = []
+        for raw in model_specs:
+            item = str(raw).strip()
+            if "=" not in item or ":" not in item.split("=", 1)[1]:
+                raise ValueError(
+                    f"Invalid --model-spec {raw!r}; expected NAME=CKPT_PATH:COHORT_NPZ"
+                )
+            name, rest = item.split("=", 1)
+            ckpt_s, cohort_s = rest.rsplit(":", 1)
+            ckpt_p = Path(ckpt_s)
+            cohort_p = Path(cohort_s)
+            if not ckpt_p.is_absolute():
+                ckpt_p = eff_release_dir / ckpt_p
+            if not cohort_p.is_absolute():
+                cohort_p = eff_release_dir / cohort_p
+            parsed.append((name.strip(), ckpt_p, cohort_p))
+        return eff_release_dir, parsed
+
+    if v4:
+        return eff_release_dir, [
+            (
+                "v4_b6vnext_soup_60ep4_40ep3_exactbn",
+                eff_release_dir / "v4_b6vnext_soup_60ep4_40ep3_exactbn.pt",
+                eff_release_dir / "v4_b6vnext_soup_60ep4_40ep3_exactbn.matched_cohort.npz",
+            ),
+            (
+                "v4_b6vnext_ep4",
+                eff_release_dir / "v4_b6vnext_ep4.pt",
+                eff_release_dir / "v4_b6vnext_ep4.matched_cohort.npz",
+            ),
+        ]
+
+    return eff_release_dir, [
+        (
+            "v32_soup_55_30_e1_15_s2",
+            eff_release_dir / "v32_soup_55_30_e1_15_s2.pt",
+            eff_release_dir / "v32_soup_55_30_e1_15_s2.balanced_asnorm2400.npz",
+        ),
+        (
+            "v32_ep3",
+            eff_release_dir / "v32_ep3.pt",
+            eff_release_dir / "v32_ep3.balanced_asnorm2400.npz",
+        ),
+    ]
 
 
 def utc_now_iso() -> str:
@@ -718,12 +779,27 @@ def calibrate_nf_0913_enrollment_guard(
     }
 
 
-def main() -> None:
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="5-mode calibration, Z-Norm, duration calibration, and nf_0913 guard evaluation.")
     ap.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
+    ap.add_argument("--out-json", type=Path, default=None, help="Optional explicit JSON report output path (default: <out-dir>/calibration_and_znorm_report.json)")
+    ap.add_argument("--release-dir", type=Path, default=None, help="Override model release directory (default: V3.2 release dir, or V4 release dir with --v4)")
+    ap.add_argument("--v4", action="store_true", help="Use V4 B6-vNext primary champion & ep4 preset (matched_cohort.npz)")
+    ap.add_argument(
+        "--model-specs",
+        action="append",
+        default=[],
+        metavar="NAME=CKPT:COHORT",
+        help="Repeatable custom model spec NAME=CKPT_PATH:COHORT_NPZ for V4/V5 runs (overrides preset)",
+    )
     ap.add_argument("--device", type=str, default="cuda:0")
     ap.add_argument("--top-k", type=int, default=200)
     ap.add_argument("--update-extra-report", action="store_true", help="Also populate nf_0913_enrollment_guard in voices_3dspk_913_extra_report.json")
+    return ap
+
+
+def main() -> None:
+    ap = build_arg_parser()
     args = ap.parse_args()
 
     t0 = time.time()
@@ -775,10 +851,11 @@ def main() -> None:
     spec_0913 = load_nf_0913_classroom(NF_0913_ROOT)
     print(f"  Vox1-O={len(vox_map)} wavs, 3DSpk-Dev={len(td_map)} wavs, CN-Celeb.E={len(cnc_items)} wavs, nf_0913={len(spec_0913.get('wav_map', {}))} wavs", flush=True)
 
-    models_spec = [
-        ("v32_soup_55_30_e1_15_s2", RELEASE_DIR / "v32_soup_55_30_e1_15_s2.pt", RELEASE_DIR / "v32_soup_55_30_e1_15_s2.balanced_asnorm2400.npz"),
-        ("v32_ep3", RELEASE_DIR / "v32_ep3.pt", RELEASE_DIR / "v32_ep3.balanced_asnorm2400.npz"),
-    ]
+    eff_release_dir, models_spec = resolve_model_specs(
+        release_dir=args.release_dir,
+        v4=bool(args.v4),
+        model_specs=args.model_specs,
+    )
 
     report: Dict[str, Any] = {
         "generated_at_utc": utc_now_iso(),
@@ -878,12 +955,13 @@ def main() -> None:
         }
 
     report["total_elapsed_sec"] = round(time.time() - t0, 2)
-    rep_path = out_dir / "calibration_and_znorm_report.json"
+    rep_path = Path(args.out_json) if args.out_json is not None else (out_dir / "calibration_and_znorm_report.json")
+    rep_path.parent.mkdir(parents=True, exist_ok=True)
     rep_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
     print(f"\n[cal] Saved full report -> {rep_path} ({report['total_elapsed_sec']:.1f}s)", flush=True)
 
     if args.update_extra_report:
-        extra_p = RELEASE_DIR / "voices_3dspk_913_extra_report.json"
+        extra_p = eff_release_dir / "voices_3dspk_913_extra_report.json"
         if extra_p.exists():
             extra = json.loads(extra_p.read_text(encoding="utf-8"))
             for name in report["models"]:

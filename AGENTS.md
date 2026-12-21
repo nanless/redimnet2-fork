@@ -4,9 +4,15 @@
 
 - 本机（本地 Mac）对 GitHub 只读：浏览、下载、clone、fetch、pull 都可以，上传和推送不走。文件、代码、文档、数据、提交对象和分支都在限制范围内，网页、API、gh、自动同步也不作为例外。
 - 本机 `remote.*.pushurl=disabled://github-push-blocked-by-policy` 是这条限制的落地方式，保留原样即可。改 URL、remote、端口，或者用代理、隧道让本机继续上传，效果上等于把限制绕过去。
-- 用户后来放宽了一步：任务需要的仓库可以同步到 `dev_a800_2gpus`，由服务器自身的仓库或进程连接 GitHub，执行任务需要的提交和推送。本机可以用 SSH 发起远程命令；在本机 git push 再把数据流转出去不行。此前“服务器中转也禁止”的笼统限制，已被这次服务器许可替代。
+- 用户后来放宽了一步：任务需要的仓库可以同步到 `dev_a800_1gpus`，由服务器自身的仓库或进程连接 GitHub，执行任务需要的提交和推送。本机可以用 SSH 发起远程命令；在本机 git push 再把数据流转出去不行。此前“服务器中转也禁止”的笼统限制，已被这次服务器许可替代。
 - 已删除的 `nanless/redimnet2-fork` 远端 `codex/repository-audit-20261025` 分支不恢复、不重建。本机 26 仓库的禁推配置保持不变，这些仓库也不必重新扫描。
 - 本地编辑、commit 可以做，作者与提交者仍是 `nanless <francis7999@outlook.com>`。需要写 GitHub 时走上面的服务器方式；GitLab 仍按用户指定的目的地协作。规则维护本身不代表仓库已经迁移或推送过，历史操作保持历史含义。
+
+## 当前主冠军与发布边界（2026-12-21）
+
+- **统一主冠军**：ReDimNet2 V4 `B6-vNext` 精确方差权重融合模型 `v4_b6vnext_soup_60ep4_40ep3_exactbn`（纯单点次军 `v4_b6vnext_ep4`，V3.2 降格为归档回退），权威资产清单位于 `/root/group-shared/voiceprint/experiments/redimnet2/CHAMPION_MANIFEST.json`（`schema: redimnet2_champion_manifest/v3`），完整证据见 [24 号发布总账](docs/24-V4全系统红队修复与B6vNext发布总账.md)。
+- **物理目录名不改名约定**：vePFS 上的历史目录名 `models/a800_2gpus/` 保持原样不重命名；当前开发机为单卡 `dev_a800_1gpus`（1×A800-80GB，默认 `CUDA_VISIBLE_DEVICES=0`）。
+- **推理引擎与 L4 边界**：A800 `sm_80` **FP32 TensorRT** 是现行唯一已验收严格生产引擎（4/4 门禁全过；FP16-v3 拒绝）。真机 L4 `sm_89` 硬件构建与验证因当前暂无多余 L4 机器已**显式暂停/延后**，严禁冒充真机 L4 验收通过。
 
 ## 大数据落点硬规则（2026-11-09 起）
 

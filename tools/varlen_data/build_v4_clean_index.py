@@ -4,7 +4,7 @@
 + VOICES / All-11-Eval Zero-Leakage Audit.
 
 Never copies raw audio (vePFS-safe: writes compact Parquet/NPY/JSON overlays < 100 MB).
-Uses CPU multiprocessing + single GPU (set CUDA_VISIBLE_DEVICES=1 on dev_a800_2gpus).
+Uses CPU multiprocessing + single GPU (set CUDA_VISIBLE_DEVICES=0 on dev_a800_1gpus).
 """
 
 from __future__ import annotations

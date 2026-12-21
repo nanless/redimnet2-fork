@@ -13,7 +13,7 @@ Stage B (--stage dedup|all):
   by full pairwise acoustic deduplication (cos >= 0.85 intra/cross-corpus) and zero-leakage
   audit (cos >= 0.80 vs any eval speaker) -> global_v32_centroids_153k.pt & excluded_dup_classes_v4_v32space.json.
 
-Never copies raw audio (vePFS-safe). Verified on dev_a800_2gpus GPU 1 dry run before Volcengine launch.
+Never copies raw audio (vePFS-safe). Verified on dev_a800_1gpus GPU 0 dry run before Volcengine launch.
 """
 
 from __future__ import annotations
@@ -65,7 +65,7 @@ DEFAULT_FIREREDVAD_MODEL_DIR = Path(
 DEFAULT_CONFORMER_VAD_ONNX = Path(
     "/root/group-shared/voiceprint/artifacts/redimnet2/elementary_classroom_v3/models/conformer_vad_noncausal_12m.sim.onnx"
 )
-DEFAULT_OUT_DIR = Path("/root/group-shared/voiceprint/artifacts/redimnet2/varlen_v4_prep_8gpu")
+DEFAULT_OUT_DIR = Path("/root/group-shared/voiceprint/artifacts/redimnet2/varlen_v4_prep_8gpu_v2")
 
 
 def init_dist(backend: str = "nccl") -> Tuple[int, int, int]:

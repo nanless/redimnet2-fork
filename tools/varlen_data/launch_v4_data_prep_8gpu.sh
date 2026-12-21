@@ -16,7 +16,7 @@ export PYTHONPATH="/root/code/github_repos/redimnet2-fork"
 
 STAGE="${1:-all}"
 REPO_DIR="/root/code/github_repos/redimnet2-fork"
-OUT_DIR="${OUT_DIR:-/root/group-shared/voiceprint/artifacts/redimnet2/varlen_v4_prep_8gpu}"
+OUT_DIR="${OUT_DIR:-/root/group-shared/voiceprint/artifacts/redimnet2/varlen_v4_prep_8gpu_v2}"
 NPROC="${NPROC_PER_NODE:-8}"
 MASTER_PORT="${MASTER_PORT:-29644}"
 

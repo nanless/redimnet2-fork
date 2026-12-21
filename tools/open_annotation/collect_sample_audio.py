@@ -73,4 +73,4 @@ def collect(selection: pathlib.Path, output: pathlib.Path, host: str):
     print(json.dumps(dict(sources=len(rows),total_bytes=receipt['total_bytes'],remote_writes=0,GPU_calls=0)))
 
 if __name__=='__main__':
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--selection',type=pathlib.Path,required=True);p.add_argument('--output',type=pathlib.Path,required=True);p.add_argument('--host',default='dev_a800_2gpus');a=p.parse_args();collect(a.selection,a.output,a.host)
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--selection',type=pathlib.Path,required=True);p.add_argument('--output',type=pathlib.Path,required=True);p.add_argument('--host',default='dev_a800_1gpus');a=p.parse_args();collect(a.selection,a.output,a.host)
