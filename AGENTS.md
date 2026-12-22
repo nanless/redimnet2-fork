@@ -11,8 +11,10 @@
 ## 当前主冠军与发布边界（2026-12-21）
 
 - **统一主冠军**：ReDimNet2 V4 `B6-vNext` 精确方差权重融合模型 `v4_b6vnext_soup_60ep4_40ep3_exactbn`（纯单点次军 `v4_b6vnext_ep4`，V3.2 降格为归档回退），权威资产清单位于 `/root/group-shared/voiceprint/experiments/redimnet2/CHAMPION_MANIFEST.json`（`schema: redimnet2_champion_manifest/v3`），完整证据见 [24 号发布总账](docs/24-V4全系统红队修复与B6vNext发布总账.md)。
-- **物理目录名不改名约定**：vePFS 上的历史目录名 `models/a800_2gpus/` 保持原样不重命名；当前开发机为单卡 `dev_a800_1gpus`（1×A800-80GB，默认 `CUDA_VISIBLE_DEVICES=0`）。
-- **推理引擎与 L4 边界**：A800 `sm_80` **FP32 TensorRT** 是现行唯一已验收严格生产引擎（4/4 门禁全过；FP16-v3 拒绝）。真机 L4 `sm_89` 硬件构建与验证因当前暂无多余 L4 机器已**显式暂停/延后**，严禁冒充真机 L4 验收通过。
+- **2026-12-21 战略方向调整**：后续不再开展小学/儿童专项声纹数据采集、配额倾斜、微调、标定或儿童注册守卫优化；既有 V3.1/V3.2/V4 的儿童与课堂评测数字严格作为带日期的历史实测证据保留，不删除也不篡改；下一阶段研发重点转向通用/成人变长、跨语种、远场鲁棒性与 `B6-Large 256D`。
+- **物理目录名不改名与单卡默认**：vePFS 上的历史目录名 `models/a800_2gpus/` 保持原样不重命名；当前开发机为单卡 `dev_a800_1gpus`（1×A800-80GB，默认 `CUDA_VISIBLE_DEVICES=0`）。2026-12-21 代码收口将 V4 数据预处理默认输出统一为 `varlen_v4_prep_8gpu_v2`，`eval_calibration_and_znorm.py` 改为可选 `--v4` / `--release-dir` / `--out-json` / `--model-specs` 参数化调用，主测试套在单卡口径下实测 `470 passed`（复核：`/root/miniforge3/envs/redimnet2/bin/python -m pytest -q tests/`）。
+- **推理引擎与 L4 边界**：A800 `sm_80` **FP32 TensorRT** 是现行唯一已验收严格生产引擎（4/4 门禁全过；FP16-v3 拒绝）。真机 L4 `sm_89` 硬件构建与验证因当前暂无多余 L4 机器已于 2026-12-21 **显式暂停/延后**（状态码 `deferred_no_l4_capacity_20261221`），严禁冒充真机 L4 验收通过。
+- **2026-12-21 共享盘清理实绩**：安全清理累计释放 **105.92 GB** 实际块占用——ReDimNet2 相关目录总计降至 **11.8 GB**（`artifacts 8.5G + experiments 2.3G + models 0.98G`），`annotation_v2` 由 `194G` 降至 `150G`（`models_v80` / `v11` / `v12` 完整保留受保护）。
 
 ## 大数据落点硬规则（2026-11-09 起）
 
@@ -311,9 +313,15 @@ checkpoints/reports/
 
 ---
 
-## 9. 阶段现状与执行门（2026-12-16 增量更新；9.1–9.4 保留 2026-11-09 历史记录）
+## 9. 阶段现状与执行门（2026-12-21 增量更新；9.0b 为 V3.2 归档、9.1–9.4 保留 2026-11-09 历史记录）
 
-### 9.0 2026-12-16 变长 V3.1/V3.2 双冠军完赛与发布（现行主线）
+### 9.0 2026-12-17 / 12-21 变长 V4 `B6-vNext` 主冠军发布与战略收口（现行主线）
+
+- **主冠军与发布产物**：V4 `B6-vNext`（16×A800 `t-20261217071410-j2zvd` 8,000 步）经精确混合高斯 BN 方差融合得到统一主冠军 `v4_b6vnext_soup_60ep4_40ep3_exactbn`（单点次军 `v4_b6vnext_ep4`），已登记至 `/root/group-shared/voiceprint/experiments/redimnet2/CHAMPION_MANIFEST.json`（v3），产物位于 `/root/group-shared/voiceprint/models/a800_2gpus/redimnet2_varlen_v4/`（含 `.pt`、opset 17 原生 `LayerNormalization` `.waveform.onnx`、A800 `sm_80` FP32/TF32 TRT `.plan`、零泄漏 2,400 条匹配 Cohort 与 5 折 CV `DurationCalibrator`）。完整证据见 [24 号总账](docs/24-V4全系统红队修复与B6vNext发布总账.md)。
+- **硬护栏与 L4 延后**：**严禁运行 `tools/varlen_train/bn_recalibrate.py`**；A800 `sm_80` FP32 TRT（4/4 严格通过，`min_cos=1.0`，`max|Δ|=1.77e-6`）为现行唯一已验收严格生产引擎（FP16-v3 拒绝）；真机 L4 `sm_89` 实验（历史任务 `t-20261217035010-s4545`）于 2026-12-21 显式暂停/延后（`deferred_no_l4_capacity_20261221`）。
+- **战略与工程收口（2026-12-21）**：不再开展小学/儿童专项声纹采标、配额倾斜、微调、标定或儿童守卫优化（既有儿童/课堂指标按历史实测证据保留）；后续聚焦通用/成人变长、跨语种、远场与 `B6-Large 256D`。同日安全清理释放 `105.92 GB`（ReDimNet2 共 `11.8 GB`：`artifacts 8.5G + experiments 2.3G + models 0.98G`；`annotation_v2` `194G → 150G` 且保护 `models_v80/v11/v12`）；单卡默认 `CUDA_VISIBLE_DEVICES=0`、`varlen_v4_prep_8gpu_v2`、`eval_calibration_and_znorm.py --v4` 参数化与 `470 passed` 主测试套收口完成。
+
+### 9.0b 2026-12-16 变长 V3.1/V3.2 双冠军完赛与发布（归档回退）
 
 - **上游标注与六域索引**：三训练域开源标注已于 2026-12-13 由 `audio-captioner-studio` 完赛 232/232 片（取代 2026-11-09 停止的仓库内 v6 标注线）；六域统一变长索引 `/root/group-shared/voiceprint/artifacts/redimnet2/varlen_v3_index/` 含 `13,817,977` 行 / `154,279` 活跃说话人（`excluded_dup_classes.json` 登记 `1,169` 重复类，训练期 `compute_dead_class_ids` 屏蔽 `10,984` 死/重复类；50,000 条教室 RIR 镜像至 `/root/group-shared/voiceprint/data/rirs_monaural_16k_all_distances_20250527/`）。
 - **三阶段 16×A800 训练与双冠军发布**：V3.1 Stage-2（`t-20261216004345-tpxvn`）→ Stage-3（`t-20261216115228-wmvvq`）→ V3.2 Adult+Child High-Margin LM（`t-20261216144329-rjhv8`）全部完成。权威清单 `/root/group-shared/voiceprint/experiments/redimnet2/CHAMPION_MANIFEST.json`（v2）与发布目录 `/root/group-shared/voiceprint/models/a800_2gpus/redimnet2_varlen_v32/` 已落盘两份冠军（全能主冠军 `v32_soup_55_30_e1_15_s2`、中文课堂与 3DSpk 专精 `v32_ep3`）的 `.pt`、7 档 `.waveform.onnx`（`min_cos >= 0.9999998`）、A800 TRT FP32 `.plan`（4 门全过 `min_cos=1.0`）及零泄漏 2,400 条均衡 AS-Norm `.npz`。完整数字与协议见 `docs/23-变长V32训练评测与发布总账.md`。
@@ -468,7 +476,8 @@ exec /bin/bash <包根>/runtime/lm_launch.sh'
 | `docs/16-实验维护与验收边界.md` | 三条实验线的维护入口、恢复与发布的验收边界（第 9 节的详细版） |
 | `docs/17-脚本与入口总表.md` | 全部入口的真实参数、输入输出和风险 |
 | `docs/18-文档索引与状态.md` | 防漂规矩、逐篇可信度、不能照做的说法 |
-| `docs/23-变长V32训练评测与发布总账.md` | **现行主线**：2026-12-16 变长 V3.1/V3.2 六域索引、16×A800 训练、五层与 `Elem-CrossLesson-v1` 评测、双冠军与发布产物 |
+| `docs/24-V4全系统红队修复与B6vNext发布总账.md` | **现行主线**：2026-12-17 V4 `B6-vNext` 全系统修复、五模型对决、发布清单、A800 TRT / DER 与 2026-12-21 战略收口、共享盘清理实绩 |
+| `docs/23-变长V32训练评测与发布总账.md` | 归档回退：2026-12-16 变长 V3.1/V3.2 六域索引、16×A800 训练、五层与 `Elem-CrossLesson-v1` 评测、原双冠军发布记录 |
 | `docs/19-今日工作与后续入口.md` | 2026-11-08/09 历史工作记录与第 6 节存储规范（现行硬规定） |
 | `docs/STATUS.md` | 会漂的状态：HEAD、权限位、pytest 摘要、产物 sha（生成器见 `tools/gen_status.py`，不手改） |
 | `docs/ANNOTATION-PROGRESS.md` | 标注本轮完成量、折算总进度、速率与预计（`tools/annotation_progress.py` 生成，不手改） |

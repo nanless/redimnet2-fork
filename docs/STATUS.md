@@ -10,23 +10,20 @@
 
 ## 1. 仓库
 
-- 完整 HEAD：`89f77e6ad7bcf380d45fc83d68841fc889bcb070`
+- 完整 HEAD：`2c145755d67eb307dee179d85bbd145153e80e28`
 - 当前分支：`main`
-- 顶端提交：`89f77e6 2026-12-16 16:56:01 +0000 docs: sync V3.1/V3.2 release ledger, retire deleted worktree refs, and remove stale repo-local .agents/skills duplicates`
-- 未提交改动：12 项（`git status --porcelain | wc -l`；若本文件刚被改，会把自己算进去）
+- 顶端提交：`2c14575 2026-12-21 06:33:08 +0000 chore(v4): single-GPU dev_a800_1gpus defaults, CLI presets, L4 deferred docs, and varlen_v4_prep_8gpu_v2 alignment`
+- 未提交改动：9 项（`git status --porcelain | wc -l`；若本文件刚被改，会把自己算进去）
 
 ```
  M AGENTS.md
- M docs/09-VAD标注与RTTM.md
- M docs/10-云端八卡训练.md
- M docs/15-三语料B6八卡短测与正式训练记录.md
+ M README.md
+ M docs/17-脚本与入口总表.md
  M docs/18-文档索引与状态.md
- M docs/23-变长V32训练评测与发布总账.md
- M docs/ANNOTATION-PROGRESS.md
- M docs/reviews/2026-10-25-全仓检查与修复报告.md
- M docs/reviews/2026-10-25-晚间云端只读核验.md
- M docs/reviews/2026-10-26-全仓二次审查与任务故障核验.md
- M docs/reviews/2026-10-27-文档与技能同步记录.md
+ M docs/19-今日工作与后续入口.md
+ M docs/24-V4全系统红队修复与B6vNext发布总账.md
+ M docs/README.md
+ M docs/STATUS.md
  M tools/open_annotation/native_transformers_batch.py
 ```
 

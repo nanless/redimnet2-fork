@@ -92,7 +92,7 @@ V4 在 `varlen_v3_index`（六域 `13,817,977` 行、`154,279` 活跃类）之�
 
 ## 5. 官方发布产物、A800 TRT、E2E DER 与 L4 边界
 
-权威清单：`/root/group-shared/voiceprint/experiments/redimnet2/CHAMPION_MANIFEST.json`（`schema: redimnet2_champion_manifest/v3`，更新于 `2026-12-17T11:46:28+0000`）。产物目录：`/root/group-shared/voiceprint/models/a800_2gpus/redimnet2_varlen_v4/`。
+权威清单：`/root/group-shared/voiceprint/experiments/redimnet2/CHAMPION_MANIFEST.json`（`schema: redimnet2_champion_manifest/v3`，更新于 `2026-12-21T06:30:00+0000`）。产物目录：`/root/group-shared/voiceprint/models/a800_2gpus/redimnet2_varlen_v4/`。
 
 | 角色 | 产物文件 | SHA256（前 16 位） | 2026-12-17 实测结论 |
 |---|---|---|---|
@@ -108,13 +108,21 @@ V4 在 `varlen_v3_index`（六域 `13,817,977` 行、`154,279` 活跃类）之�
 
 - **A800 FP16-v3 审计结果（拒绝作为严格生产精度）**：即使采用原生 `LayerNormalization`（opset 17），A800 TRT `10.10.0.31` FP16-v3 仍未通过严格精度门禁（`global_min_cos=0.999895 < 0.9999`、`50kids max|Δscore|=0.003805 > 0.0020`、3s p50 `6.566 ms`）；严格零漂生产须选用 **FP32 TRT**，对延迟更敏感且接受 `0.0023` 极值分差时可选 **TF32 TRT**（适配器预热后 0.25/0.5/1.0/3.0/5.0/8.0s p50 分别为 `4.800 / 4.159 / 4.458 / 5.732 / 8.259 / 11.609 ms`）。
 - **端到端分离 DER 标定（`v4_e2e_diar_der_report.json`）**：在 `speaker_diarize.py` 8 条真实多人 GT 课堂录音上扫参 `--ahc-threshold`，`v4_b6vnext_soup` 在 **`--ahc-threshold 0.85`** 取得最优 `DER@0.25s = 65.90%`（`Confusion = 8.04%`、`Miss = 57.13%`、`FA = 0.73%`、`DER@0s = 68.33%`、均值预测人数 `3.62`、精确匹配 `2/8`），优于 `v32_soup` 同阈值 `66.23%`（`Confusion = 8.38%`）；在 16 条 `>16 s` 长音频稳定性检查中 `0.85` 相对旧基线 `0.70` 仅偏移 `0.60%`。
-- **真机 L4 `sm_89` 边界（2026-12-21 已显式暂停/延后）**：上述已验收 `.plan` 均为 A800（`sm_80`）产物；因当前暂无多余 L4 机器，真机 1×NVIDIA-L4（`ml.gni3.3xlarge`）TRT 构建与验证实验（历史排队任务 `t-20261217035010-s4545`）已**显式暂停/延后**，**A800 `sm_80` FP32 TRT 为现行唯一已验收严格生产引擎**，严禁冒充真机 L4 验收通过。
-- **2026-12-21 单卡开发机与脚本收口更新**：当前开发主机为单卡 `dev_a800_1gpus`（vePFS 物理目录 `models/a800_2gpus/` 保持不改名）；已完成 `build_v32_balanced_asnorm_and_verify.py` 默认 `CUDA_VISIBLE_DEVICES=0`、`collect_sample_audio.py` 默认 `--host dev_a800_1gpus`、`launch_v4_data_prep_8gpu.sh` / `run_v4_vad_and_dedup_8gpu.py` 默认输出对齐 `varlen_v4_prep_8gpu_v2`、`eval_calibration_and_znorm.py` 可选 `--release-dir` / `--out-json` / `--v4` / `--model-specs` CLI 化，以及 `CHAMPION_MANIFEST.json` L4 延后状态同步与 `speaker_diarize_infer` 侧 opt-in `--champion-manifest` 接线。
+- **真机 L4 `sm_89` 边界（2026-12-21 已显式暂停/延后）**：上述已验收 `.plan` 均为 A800（`sm_80`）产物；因当前暂无多余 L4 机器，真机 1×NVIDIA-L4（`ml.gni3.3xlarge`）TRT 构建与验证实验（历史排队任务 `t-20261217035010-s4545`）已**显式暂停/延后**（状态码 `deferred_no_l4_capacity_20261221`），**A800 `sm_80` FP32 TRT 为现行唯一已验收严格生产引擎**，严禁冒充真机 L4 验收通过。
+- **2026-12-21 单卡开发机与脚本收口更新**：当前开发主机为单卡 `dev_a800_1gpus`（vePFS 物理目录 `models/a800_2gpus/` 保持不改名）；已完成 `build_v32_balanced_asnorm_and_verify.py` 默认 `CUDA_VISIBLE_DEVICES=0`、`collect_sample_audio.py` 默认 `--host dev_a800_1gpus`、`launch_v4_data_prep_8gpu.sh` / `run_v4_vad_and_dedup_8gpu.py` 默认输出对齐 `varlen_v4_prep_8gpu_v2`、`eval_calibration_and_znorm.py` 可选 `--release-dir` / `--out-json` / `--v4` / `--model-specs` CLI 化，以及 `CHAMPION_MANIFEST.json` L4 延后状态同步与 `speaker_diarize_infer` 侧 opt-in `--champion-manifest` 接线；同日主测试套实测 `470 passed`（复核：`/root/miniforge3/envs/redimnet2/bin/python -m pytest -q tests/`）。
 
 复核清单：`cat /root/group-shared/voiceprint/experiments/redimnet2/CHAMPION_MANIFEST.json`
 
+---
 
-## 已知缺口与最终模型反查（2026-12-17）
+## 6. 2026-12-21 战略方向收口与共享盘清理台账
+
+- **战略方向收口（2026-12-21 起）**：后续不再开展小学/儿童专项声纹数据采集、配额倾斜、微调、标定或儿童注册守卫优化。本文第 1–5 节与 [23 号](23-变长V32训练评测与发布总账.md) 中的小学/儿童与课堂指标严格作为带日期的历史实测证据保留，不删除也不改写。下一阶段研发重点聚焦通用/成人变长、跨语种、远场鲁棒性与 `B6-Large 256D`。
+- **共享盘清理实绩（2026-12-21）**：安全清理累计释放 **105.92 GB** 实际块占用——ReDimNet2 相关目录总计降至 **11.8 GB**（`artifacts 8.5G + experiments 2.3G + models 0.98G`），`annotation_v2` 由 **194 GB** 降至 **150 GB**（`models_v80`、`models_v11`、`models_v12` 均完整留存受保护）；vePFS 物理目录 `models/a800_2gpus/` 保持原名不变。
+
+---
+
+## 7. 已知缺口与最终模型反查（2026-12-17）
 
 1. **各项改进没有单独消融。** 数据提纯与去重、混响池、B6-vNext 7 处架构改动、清幽灵子中心 + K=2、语言去相关（GRL）、训练稳定化都在 V3.2 到 V4 的同一次训练里一起改动，目前只有合计效果。已单独验证的只有：精确方差 BN Soup、校准方式、TensorRT 精度、AHC 阈值、轻声测试修复、EMA/Soup 对比；课堂增强开关是跨代对照（V3.1 开、V3.2 关、V4 开）。
 2. **K=2 子中心实际重合。** 反查 V4 最终分类头（328,190 个向量 = 164,095 类 x 2）：两个子中心余弦相似度中位数 0.989，100% 的类大于 0.95，小于 0.85 的为 0%。K=2 LSE 在实际上等价于 K=1；V4 的收益应归因于“删除 218,532 个变速幽灵子中心”，而不是“多子中心带来多样性”。
