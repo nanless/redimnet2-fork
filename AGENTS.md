@@ -14,7 +14,7 @@
 - **2026-12-21 战略方向调整**：后续不再开展小学/儿童专项声纹数据采集、配额倾斜、微调、标定或儿童注册守卫优化；既有 V3.1/V3.2/V4 的儿童与课堂评测数字严格作为带日期的历史实测证据保留，不删除也不篡改；下一阶段研发重点转向通用/成人变长、跨语种、远场鲁棒性与 `B6-Large 256D`。
 - **物理目录名不改名与单卡默认**：vePFS 上的历史目录名 `models/a800_2gpus/` 保持原样不重命名；当前开发机为单卡 `dev_a800_1gpus`（1×A800-80GB，默认 `CUDA_VISIBLE_DEVICES=0`）。2026-12-21 代码收口将 V4 数据预处理默认输出统一为 `varlen_v4_prep_8gpu_v2`，`eval_calibration_and_znorm.py` 改为可选 `--v4` / `--release-dir` / `--out-json` / `--model-specs` 参数化调用，主测试套在单卡口径下实测 `470 passed`（复核：`/root/miniforge3/envs/redimnet2/bin/python -m pytest -q tests/`）。
 - **推理引擎与 L4 边界**：A800 `sm_80` **FP32 TensorRT** 是现行唯一已验收严格生产引擎（4/4 门禁全过；FP16-v3 拒绝）。真机 L4 `sm_89` 硬件构建与验证因当前暂无多余 L4 机器已于 2026-12-21 **显式暂停/延后**（状态码 `deferred_no_l4_capacity_20261221`），严禁冒充真机 L4 验收通过。
-- **2026-12-21 共享盘清理实绩**：安全清理累计释放 **105.92 GB** 实际块占用——ReDimNet2 相关目录总计降至 **11.8 GB**（`artifacts 8.5G + experiments 2.3G + models 0.98G`），`annotation_v2` 由 `194G` 降至 `150G`（`models_v80` / `v11` / `v12` 完整保留受保护）。
+- **2026-12-21 共享盘清理实绩与留存边界**：安全清理累计释放 **105.92 GB** 实际块占用——ReDimNet2 相关目录总计降至 **11.8 GB**（`artifacts 8.5G + experiments 2.3G + models 0.98G`），`annotation_v2` 由 `194G` 降至 `150G`（`models_v80` / `v11` / `v12` 完整保留受保护）。已清理的中间产物包括 `varlen_v2_index/varlen_index.{arrow,parquet}`、历史 V2/V3.1 过程训练目录及中间 `model_ep1/ep2.pt`/`last_state.pt`；旧仓库内标注目录 `/root/group-shared/voiceprint/open_annotation/` 亦已退役清空（由 `audio-captioner-studio` 232/232 片完赛取代）。下游推理仓 `speaker_diarize_infer` 已同步完成 Route 1 加固、opt-in `--use-champion-manifest` 接线与 2026-12-21 收口，并推送公司 GitLab `origin/main`（基线提交 `e5bf553`，截至 2026-12-21 `159 passed, 1 skipped`）。
 
 ## 大数据落点硬规则（2026-11-09 起）
 

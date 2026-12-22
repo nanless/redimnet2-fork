@@ -1,6 +1,6 @@
 # 标注进度看板（2026-11-09 历史快照，自动生成）
 
-> **2026-12-16 归档说明**：本看板记录的是仓库内旧标注线 `run-v6`（`t-20261108144507-mrvsh`）在 2026-11-09 停止后的最终快照（停在 966,520 源 / 3,863 片，22.43%）。三训练域全量 232 片开源标注已于 2026-12-13 由 `audio-captioner-studio` 完赛并汇入 V3.1/V3.2 `varlen_v3_index`，详见 [23 号文档](23-变长V32训练评测与发布总账.md)。
+> **2026-12-16 归档说明**：本看板记录的是仓库内旧标注线 `run-v6`（`t-20261108144507-mrvsh`）在 2026-11-09 停止后的最终快照（停在 966,520 源 / 3,863 片，22.43%）。三训练域全量 232 片开源标注已于 2026-12-13 由 `audio-captioner-studio` 完赛并汇入 V3.1/V3.2 `varlen_v3_index`，详见 [23 号文档](23-变长V32训练评测与发布总账.md)（现行 V4 主线见 [24 号文档](24-V4全系统红队修复与B6vNext发布总账.md)）；旧目录 `/root/group-shared/voiceprint/open_annotation/` 现已退役清空（2026-12-22 核实）。
 
 > 生成：`python3 tools/annotation_progress.py --out docs/ANNOTATION-PROGRESS.md`。
 > 数据来源：`queue/broker.json` 与 `queue/completed/*.json` 的 `source_count` 求和；

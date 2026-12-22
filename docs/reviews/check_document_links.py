@@ -80,7 +80,11 @@ def inspect(root):
                     'line': text[:offset].count('\n') + 1, 'target': target}
             target_path = path.parent / unquote(parsed.path)
             item['exists'] = target_path.exists()
-            item['external_to_repository'] = not target_path.resolve().is_relative_to(root)
+            try:
+                target_path.resolve().relative_to(root)
+                item['external_to_repository'] = False
+            except ValueError:
+                item['external_to_repository'] = True
             links.append(item)
             if not item['exists']:
                 failures.append(item)

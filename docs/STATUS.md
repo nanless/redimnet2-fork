@@ -10,21 +10,33 @@
 
 ## 1. 仓库
 
-- 完整 HEAD：`2c145755d67eb307dee179d85bbd145153e80e28`
+- 完整 HEAD：`8e57e621c65b35004a31c9a3e6d935fa0e83fdd9`
 - 当前分支：`main`
-- 顶端提交：`2c14575 2026-12-21 06:33:08 +0000 chore(v4): single-GPU dev_a800_1gpus defaults, CLI presets, L4 deferred docs, and varlen_v4_prep_8gpu_v2 alignment`
-- 未提交改动：9 项（`git status --porcelain | wc -l`；若本文件刚被改，会把自己算进去）
+- 顶端提交：`8e57e62 2026-12-22 08:51:51 +0000 docs: 全仓文档对齐 V4 B6-vNext 主线、2026-12-21 战略收口、共享盘清理实绩与 V4 脚本索引`
+- 未提交改动：27 项（`git status --porcelain | wc -l`；若本文件刚被改，会把自己算进去）
 
 ```
  M AGENTS.md
  M README.md
+ M docs/16-实验维护与验收边界.md
  M docs/17-脚本与入口总表.md
  M docs/18-文档索引与状态.md
- M docs/19-今日工作与后续入口.md
+ M docs/20-标注结果归档与跳过规则.md
+ M docs/21-标注结果归集验收报告.md
+ M docs/22-续标注跳过集合与候选索引.md
+ M docs/23-变长V32训练评测与发布总账.md
  M docs/24-V4全系统红队修复与B6vNext发布总账.md
- M docs/README.md
- M docs/STATUS.md
- M tools/open_annotation/native_transformers_batch.py
+ M docs/ANNOTATION-PROGRESS.md
+ M docs/plans/2026-10-25-全仓检查与实验代码归仓.md
+ M docs/plans/2026-10-26-PTN前向非有限值隔离诊断.md
+ M docs/plans/2026-10-26-PTN完整取证接续与标注时钟修复.md
+ M docs/plans/2026-10-27-跨节点内容身份与八卡标注恢复.md
+ M docs/plans/2026-10-27-转写提速与保留旧结果接续.md
+ M docs/plans/2026-10-27-转写提速方案反思与执行优先级.md
+ M docs/plans/2026-10-28-B8正式选型与默认检查操作草案.md
+ M docs/plans/2026-10-28-八卡转写提速实测与有界交接.md
+ M docs/plans/2026-10-28-原生正式准入有限证明的启动成本预算.md
+... 其余 7 项省略
 ```
 
 复核：`git rev-parse HEAD`、`git log -1 --format='%h %ad %s'`、`git status --porcelain | wc -l`
