@@ -12,6 +12,7 @@ import fcntl
 import hashlib
 import json
 import os
+import signal
 from pathlib import Path
 import secrets
 import stat
@@ -27,6 +28,30 @@ else:
     from readonly_progress import strict_json
 
 POLICY = 'asr_fixed_cohort_fa_single/v1'
+
+_COHORT_TIMEOUT = float(os.environ.get('REDIMNET2_NATIVE_COHORT_TIMEOUT', '900'))
+
+
+class CohortTimeout(Exception):
+    """A fixed native cohort did not return within the configured bound."""
+
+
+def _alarm(signum, frame):
+    raise CohortTimeout('native cohort generation exceeded %ss' % _COHORT_TIMEOUT)
+
+
+def _guarded_infer(fn, batch):
+    """Bound one GPU cohort call so a wedged generation fails explicitly."""
+    if _COHORT_TIMEOUT <= 0:
+        return fn(batch)
+    previous = signal.signal(signal.SIGALRM, _alarm)
+    signal.setitimer(signal.ITIMER_REAL, _COHORT_TIMEOUT)
+    try:
+        return fn(batch)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
 MAX_PLAN_ROWS = 256
 MAX_PACKET_BYTES = 64 * 1024**2
 REQUEST_FIELDS = ('row_id', 'source_id', 'window_id', 'source_record_sha256',
@@ -217,7 +242,7 @@ class NativeTransformersBatchStore:
                     try:
                         batch = [by_id[k] for k in ids]
                         need(all(row['row_id'] in verified for row in batch), 'uncommitted cohort needs every original actual PCM')
-                        native = infer_batch(batch); self._validate_outputs(native,expected)
+                        native = _guarded_infer(infer_batch, batch); self._validate_outputs(native,expected)
                         content = dict(store_identity=self.identity,plan_sha256=plan_sha,cohort=cohort,outputs=native)
                         packet = dict(schema='annotation-native-transformers-atomic-result/v1',content_sha256=digest(content),content=content)
                         need(len(canonical_bytes(packet)) <= MAX_PACKET_BYTES, 'native batch JSON exceeds bounded packet size')
