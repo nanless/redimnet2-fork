@@ -4,7 +4,7 @@
 
 这篇文档回答一组问题：这个仓库里有哪些块、它们之间的依赖方向、数据从哪进哪出、哪些部分已经冻住。目标是三个月后接手的人能凭这篇文档找到文件，知道改哪个文件会影响哪条链路，不必靠目录名去猜。
 
-核对口径：2026-11-09 只读核对仓库结构（当前开发机已迁至同共享盘单卡 `dev_a800_1gpus:/root/code/github_repos/redimnet2-fork`）。**仓库状态不写死**——HEAD 与未提交改动数用 `git rev-parse --short HEAD`、`git status --porcelain | wc -l` 查，或看自动生成的 [STATUS 第 1 节](STATUS.md)。本文引用行号的地方只对当时的提交成立，改动后按函数名重新定位。没有实际读到的内容，本文标注“未验证”，不按目录名推断。
+核对口径：仓库分层与外部边界按 2026-11-09 源码结构核对，第 3 节 ReDimNet2 模型架构、参数量与四档时长张量流按 2026-12-29 在 `dev_a800_1gpus:/root/code/github_repos/redimnet2-fork` 上的 PyTorch 真实实例化与前向运行实测更新。**仓库状态不写死**——HEAD 与未提交改动数用 `git rev-parse --short HEAD`、`git status --porcelain | wc -l` 查，或看自动生成的 [STATUS 第 1 节](STATUS.md)。本文引用行号的地方只对当时的提交成立，改动后按函数名重新定位。没有实际读到的内容，本文标注“未验证”，不按目录名推断。
 
 ---
 
@@ -88,68 +88,238 @@ L0 模型库        redimnet2/  （只依赖 torch / torchaudio / numpy，不认
 
 ## 3. 第 0 层：`redimnet2/` 模型库
 
-这一节看模型怎么把一个波形变成一个 192 维向量，以及变长批处理为什么需要一路传掩码。
+这一节把 ReDimNet2 拆开讲透：一段 `16 kHz` 语音怎样经过声学前端、6 级 2D↔1D 维度重塑骨干和注意力统计池化变成固定维度的说话人向量，Official B6、现役主冠军 V4 `B6-vNext` 与下一代 `B6-Large` 各自精确有多少参数，为什么极短语音（`0.25 s`）在深层会遇到大核补零问题，以及变长批处理为什么必须把掩码一路传到池化层。
 
-### 3.1 三个对外入口
+### 3.1 对外入口与模型配置
 
 | 入口 | 位置 | 输入 | 输出 | 说明 |
 |---|---|---|---|---|
-| `load_custom(model_name, train_type, dataset)` | `redimnet2/__init__.py:18-35` | 型号/阶段/数据集三字符串 | 已 `eval()` 的 `ReDimNet2Wrap` | 从 GitHub Release 下载 `{model}-{dataset}-{train_type}.pt`（`__init__.py:6,19-21`），用文件里的 `model_config` 自描述实例化（`:23`），`missing_keys`/`unexpected_keys` 非空即抛错（`:25-29`） |
-| `from_pretrained(...)` / `redimnet2(...)` / `hubconf.redimnet2(...)` | `__init__.py:38-47`、`__init__.py:50-53`、`hubconf.py:10-26` | 同上 | 同上 | 三个名字同一行为；`hubconf.py` 是 `torch.hub` 的入口壳 |
-| `ReDimNet2Wrap(**model_config)` | `redimnet2/redimnet2.py:508-610` | 配置字典 | `nn.Module` | 训练与自定义实验的正式入口，`ReDimNet2Custom` 只是它的别名（`:687-688`） |
+| `load_custom(model_name, train_type, dataset)` | `redimnet2/__init__.py` | 型号/阶段/数据集三字符串 | 已 `eval()` 的 `ReDimNet2Wrap` | 从 GitHub Release 下载 `{model}-{dataset}-{train_type}.pt`，用文件里的 `model_config` 自描述实例化，`missing_keys`/`unexpected_keys` 非空即抛错 |
+| `from_pretrained(...)` / `redimnet2(...)` / `hubconf.redimnet2(...)` | `redimnet2/__init__.py`、`hubconf.py` | 同上 | 同上 | 三个名字同一行为；`hubconf.py` 是 `torch.hub` 的入口壳 |
+| `ReDimNet2Wrap(**model_config)` | `redimnet2/redimnet2.py` | 配置字典 | `nn.Module` | 训练与自定义实验的正式入口，`ReDimNet2Custom` 是它的别名 |
+| `b6_legacy_config()` / `b6_vnext_config()` / `b6_large_config()` | `redimnet2/v4_configs.py` | 可选覆写参数 | `model_config` 字典 | 仓库内置的 B6 三代权威配置构造器（对应 Official B6、`B6-vNext`、`B6-Large`） |
+| `load_warmstart_b6_vnext(model, ckpt_or_sd, ...)` | `redimnet2/v4_configs.py` | 目标模型与旧 B6 权重 | 加载统计字典 | 将传统 B6/V3.2 权重无损热启动到 `B6-vNext`（见第 3.6.5 节） |
 
-**外部边界**：`load_custom` 的权重来源是硬编码的 GitHub Release 地址（`__init__.py:6`）。离线机器上它必然失败；这是仓库对“公开权重”的边界，不是 bug。仓库内训练/评测不经过它，而是直接构造 `ReDimNet2Wrap` 再 `load_state_dict`。
+**外部边界**：`load_custom` 的权重来源是硬编码的 GitHub Release 地址，离线机器上必然失败；这是对“公开权重”的边界，不是故障。仓库内训练、导出和评测直接用 `ReDimNet2Wrap(**cfg)` 构造并加载本地权重。另外，历史小规格型号 `B0–B5` 不在 `redimnet2/` 包内内置字典，仍只在训练配方 YAML 或检查点的 `model_config` 中定义；现役 B6 三代配置统一收口在 `redimnet2/v4_configs.py`。
 
-### 3.2 形状与数据流
+### 3.2 端到端数据流与训练/推理分流
 
-`ReDimNet2Wrap.forward(x, lengths=None)`（`redimnet2/redimnet2.py:611-685`）一条路走完：
+ReDimNet2 的核心思路并不复杂：语音频谱是一张二维图（频率轴 × 时间轴），**2D 卷积**擅长提取局部频带纹路和共振峰结构，**1D 序列模块**擅长跨很长时间捕捉说话人的整体韵律与长期声道特征。传统网络往往把 2D 和 1D 简单串成前后两半，而 ReDimNet2 在 6 个 Stage 里反复把张量在 2D `[B, c, f, T]` 和 1D `[B, C×F, T]` 之间无损变形，同时利用**时间下采样（Time-Pooled）**把计算量集中在压缩后的时间轴上，最后再用 `MaskResample` 还原到同一时间基准 `T₀` 做跨 Stage 软加权聚合。
 
-```text
-波形 (B, T) 或 (B, 1, T)
-  │  [可选] make_sample_mask(lengths) → (B, 1, T)           masking.py:43
-  ▼ spec(x[, mask])
-梅尔/时频特征 (B, 1, F, T)   F=72 默认                     features.py:135-260 或 features_tf.py:397-478
-  │  时间维截到 time_stride 的整数倍（有掩码时才截）        redimnet2.py:650-670
-  ▼ backbone(x, mask)                                        redimnet2.py:423-507
-逐 stage 的 1D 特征列表 → fin_wght1d 软加权 → (B, C·F, T)
-  ▼ 池化（ASTP 默认）                                       poolings.py:147-241
-(B, 2·C·F) → BatchNorm1d → Linear(→ embed_dim=192)
-  ▼ 可选 bn2（emb_bn）
-embedding (B, 192)
+下面这张图展示现役主冠军 **V4 `B6-vNext`** 从原始波形到 192 维向量的完整路径，以及训练期附加头与推理期导出的清晰边界：
+
+```mermaid
+flowchart TD
+    WAV["16 kHz 单声道波形 [B, T_wav] (可选 lengths 掩码)"]
+    MEL["TFMelBanks: win=400(25ms) / hop=160(10ms) / nfft=512 / 72-Mel (20-7600Hz) / fix_mel_grid + Gated CMN (T_half=40)"]
+    ALIGN["时间维截断至 time_stride=4 的整数倍 T0 -> [B, 1, 72, T0]"]
+    STEM["Stem: Conv2d(1->64, 3x3, same) + LayerNorm(64) + to1d + MaskedGroupNorm -> [B, 4608, T0]"]
+    STAGES["6 级循环 stage0..stage5 (每级: weigth1d -> 2D下采样与ResBasicBlock -> 1D时空上下文 -> 上采样回 T0)"]
+    FINW["fin_wght1d: 7 路多尺度软加权聚合 (Stem + stage0..5) -> [B, 4608, T0]"]
+    HEAD["fin_to2d [B, 512, 9, T0] -> head Conv2d(512->224, 1x1) -> 展平 [B, 2016, T0]"]
+    ASTP["ASTP 池化: 拼全局均值/标准差成 6048 维 -> Conv1d(6048->128)->Tanh->Conv1d(128->2016)->Softmax -> [B, 4032]"]
+    EMB["MaskedBatchNorm1d(4032) -> Linear(4032->192) -> 192-D 说话人向量"]
+
+    WAV --> MEL --> ALIGN --> STEM --> STAGES --> FINW --> HEAD --> ASTP --> EMB
+
+    subgraph TRAIN_BRANCH["训练期附加模块 (applications/speaker_rec 与 tools/varlen_train，推理导出时完全卸载)"]
+        direction TB
+        SF2["SphereFace2 分类头: K=2 LSE Soft-SubCenter (164,095 类 x 2 = 328,190 有效模板，清 218k 幽灵子中心)"]
+        GRL["域不变约束: Domain GRL (权重 0.05) + 类心域均值正交化 (权重 1.5)"]
+    end
+
+    subgraph INFER_BRANCH["推理期导出路径 (scripts/export_onnx_v4.py 与 TensorRT)"]
+        direction TB
+        ONNX["ONNX opset 17 (纯骨干+前端，含 19 个原生 LayerNormalization 节点)"]
+        TRT["A800 sm_80 FP32 TensorRT 引擎 (4/4 严格通过，3s 推理 p50 = 7.682 ms)"]
+        ONNX --> TRT
+    end
+
+    EMB -. "仅训练期" .-> SF2
+    EMB -. "仅训练期" .-> GRL
+    EMB --> ONNX
 ```
 
-配置默认值在 `ReDimNet2Wrap.__init__` 的签名里（`redimnet2.py:509-560`）：`F=72`、`C=24`、`embed_dim=192`、`pooling_func='ASTP'`、`feat_type='pt'`、`global_context_att=True`、`hop_length=160`。三语料 B6 正式配方把这些覆盖成 `C=64`、`out_channels=224`、`return_2d_output=True`、`agg_gnorm=True`、`feat_type='tf'`（`applications/speaker_rec/examples/vb2_vox2_cnc2/recipes/redimnet2/b6/official_repro_ptn.yaml:97-169`）。
+配置默认值位于 `ReDimNet2Wrap.__init__` 签名（`redimnet2/redimnet2.py`）：`F=72`、`C=24`、`embed_dim=192`、`pooling_func=ASTP`、`feat_type=pt`、`global_context_att=True`、`hop_length=160`。正式 B6 配方将其覆盖为 `C=64`、`out_channels=224`、`return_2d_output=True`、`agg_gnorm=True`、`feat_type=tf`；V4 `B6-vNext` 在此基础上以可选开关启用 `fix_mel_grid=True`、`gated_cmn=True`、`use_freq_pos_enc=zero_init` 与 `adaptive_tcm=True`。
 
-**型号 B0–B6 不在包内**：包内没有 B0–B6 的字典或分支（对 `redimnet2/` 全目录检索 `b6`/`B6` 无命中），规模完全由配置里的 `C`、`out_channels`、`stages_setup` 决定。所以“这是 B6”只能从配方或检查点里的 `model_config` 读出来。
+### 3.3 单个 Stage 内部微解剖：2D↔1D 变身与 `TimeContextBlock1d`
 
-### 3.3 掩码契约：三处要同时成立
+骨干里的 `stage0` 到 `stage5` 遵循同一套 7 步结构。每个 Stage 的入口都会读取之前所有阶段（含 `stem`）保留在 `T₀` 分辨率上的 1D 特征，完成一轮“2D 降采样与残差提取 → 1D 多尺度时间建模 → 上采样回到 `T₀`”，再把结果追加进特征列表供后续 Stage 与最终 `fin_wght1d` 读取：
+
+```mermaid
+flowchart TD
+    IN["历史特征列表 outs: N 路 [B, 4608, T0]"]
+    S1["1. weigth1d: 逐通道 Softmax 软加权融合 N 路历史特征 -> [B, 4608, T0]"]
+    S2["2. MaskedTo2d (+ V4 ZeroInitFreqEncoder): 无损重塑为 [B, c, f, T0]，叠加 gate * freq_emb"]
+    S3["3. MaskDownConv2d: kernel=stride=(sf, stt)，降频 f->f/sf、降时 T0->T0/stt、通道扩至 sf*c*conv_exp"]
+    S4["4. N 个 ResBasicBlock (+ conv_exp!=1 时 1x1 卷积投影回 c): 分组 3x3 + 1x1 逐点 + MaskedBN2d + ReLU"]
+    S5["5. MaskedTo1d: 无损展平回 1D [B, 4608, T0/stt] (恒满足 c*f = 4608)"]
+
+    subgraph S6["6. TimeContextBlock1d (1D 时间上下文建模，含残差连接)"]
+        direction TB
+        RED["red_dim_conv: Conv1d(4608->hC, 1) + LayerNorm(hC) (hC = 72/72/96/96/144/192)"]
+        MAIN["主路 tcm: 4 个 ConvNeXtLikeBlock (k=7, 19, 31, 59) -> 4 头 StableTransformerEncoderLayer"]
+        V4B["V4 旁路 local_tcm (AdaptiveLocalContext1d): DWConv(k=9/5/3) -> MaskedBN1d -> GELU -> PWConv * res_scale"]
+        ADD["并联相加: tcm + local_tcm (热启动第 0 步 res_scale=0)"]
+        EXP["exp_dim_conv: Conv1d(hC->4608, 1) + 残差 skip"]
+        RED --> MAIN --> ADD
+        RED --> V4B --> ADD
+        ADD --> EXP
+    end
+
+    S7["7. MaskResample(stt) + MaskedGroupNorm: 最近邻上采样回 [B, 4608, T0]，追加进 outs"]
+
+    IN --> S1 --> S2 --> S3 --> S4 --> S5 --> RED
+    EXP --> S7
+```
+
+单 Stage 内部 7 步的关键实现细节（对应 `redimnet2/redimnet2.py`、`redimnet2/layers/blocks.py` 与 `redimnet2/layers/resblocks.py`）：
+
+1. **`weigth1d` 多尺度读取**：随着 Stage 推进，输入路数 `N` 依次为 `1, 2, 3, 4, 5, 6`（`stage0` 仅读 `stem` 1 路，不需学习权重；`stage1..5` 对每路特征的 4,608 个通道学习独立加权系数）。
+2. **`MaskedTo2d` 与 `ZeroInitFreqEncoder`**：将 `[B, 4608, T₀]` 重塑为进入本级时的 `[B, c, f, T₀]`。V4 把频域位置编码直接挂在 `MaskedTo2d` 内部作为子属性 `fpe`，执行 `x + gate * freq_emb`，从而不改变外层 `stage{i}` 的顺序键位。
+3. **`MaskDownConv2d` 时频联合下采样**：因为入口特征的时间长度恒为 `T₀`，卷积核与步长直接取 `(sf, stt)`（`sf` 是本级频域增量步长，`stt` 是截至本级的**累积时间步长**），一步把时间降到 `T₀ / stt`、频率降到 `f / sf`，同时把通道数映射到 `sf × c × conv_exp`。
+4. **`ResBasicBlock` 与 `conv_exp` 通道回收**：每个 Stage 串联 `3, 4, 5, 5, 4, 3` 个 `ResBasicBlock`。每个块包含两组 `分组 3×3 卷积 + 1×1 逐点卷积 + MaskedBatchNorm2d` 与 `ReLU`（B6 默认 `group_divisor=1`，即 `3×3` 卷积为深度可分离形式 `groups=outc`）。当 `conv_exp != 1` 时，块尾追加一层 `Conv2d(int(c*conv_exp)→c, 1×1) + MaskedBatchNorm2d(c)`，把通道数准确压回 `c`。
+5. **`MaskedTo1d` 无损展平**：把 `[B, c, f, T₀/stt]` 展平为 `[B, c×f, T₀/stt]`，准备送入 1D 时间建模模块。
+6. **`TimeContextBlock1d`（及 V4 旁路）**：先把 `4,608` 维压到低维瓶颈 `hC`（`[72, 72, 96, 96, 144, 192]`），主路过 4 个多尺度 `ConvNeXtLikeBlock`（核长固定为 `k=7, 19, 31, 59`）加 1 个 4 头 `StableTransformerEncoderLayer`；V4 并联接入 `AdaptiveLocalContext1d` 局部短窗分支，相加后再经 `Conv1d(hC→4608, 1)` 升维并与输入做残差相加。
+7. **`MaskResample(stt) + MaskedGroupNorm`**：把 `[B, 4608, T₀/stt]` 的时间维沿最近邻放大 `stt` 倍回到 `T₀`，经带掩码组归一化后放回特征列表 `outs`。
+
+### 3.4 三代配置与实测精确参数表
+
+以下全部参数量均由 `dev_a800_1gpus` 上 `/root/miniforge3/envs/redimnet2/bin/python` 真实构造 `ReDimNet2Wrap(**cfg)` 后逐模块精确统计得出（不含训练期分类头）。
+
+#### 3.4.1 Official B6、V4 `B6-vNext` 与 V4 `B6-Large` 全量参数对照
+
+| 模块 / 配置项 | Official B6 (`b6_legacy_config`) | V4 `B6-vNext` (`b6_vnext_config`，现役主冠军) | V4 `B6-Large` (`b6_large_config`) |
+|---|---:|---:|---:|
+| 核心规格 `(F, C, out_channels, embed_dim)` | `(72, 64, 224, 192)` | `(72, 64, 224, 192)` | `(80, 96, 256, 256)` |
+| 1D 守恒通道数 `C × F` | `4,608` | `4,608` | `7,680` |
+| 1D 时序块类型 `block_1d_type` | `conv+att` | `conv+att` + `adaptive_tcm` | `v2_conv+att` (`TimeContextBlock1dV2`) |
+| 前端 `spec` (`TFMelBanks`) | `0` | `72` | `80` |
+| `backbone.stem` | `768` | `768` | `1,152` |
+| `backbone.stem_gnorm` | `9,216` | `9,216` | `15,360` |
+| `backbone.stage0` | `992,136` | `1,003,000` (`+10,864`) | `2,590,008` (`2.590 M`) |
+| `backbone.stage1` | `1,331,656` | `1,342,520` (`+10,864`) | `3,342,744` (`3.343 M`) |
+| `backbone.stage2` | `1,738,464` | `1,753,376` (`+14,912`) | `4,378,528` (`4.379 M`) |
+| `backbone.stage3` | `1,710,432` | `1,725,344` (`+14,912`) | `4,312,672` (`4.313 M`) |
+| `backbone.stage4` | `1,958,736` | `1,985,488` (`+26,752`) | `5,154,384` (`5.154 M`) |
+| `backbone.stage5` | `2,753,984` | `2,797,248` (`+43,264`) | `7,248,960` (`7.249 M`) |
+| 6 个 Stage 参数小计 | `10,485,408` | `10,606,976` (`+121,568`) | `27,027,296` |
+| `backbone.fin_wght1d` | `32,256` | `32,256` | `53,760` |
+| `backbone.head` | `114,912` | `114,912` | `196,864` |
+| **骨干 `backbone` 合计** | **`10,642,560`** | **`10,764,128`** | **`27,294,432`** |
+| 池化 `pool` (`ASTP`) | `1,034,336` | `1,034,336` | `1,313,408` |
+| 池化后 `bn` (`MaskedBatchNorm1d`) | `8,064` | `8,064` | `10,240` |
+| 线性头 `linear` (`4032→192` / `5120→256`) | `774,336` | `774,336` | `1,310,976` |
+| **模型总参数量** | **`12,459,296` (`12.459 M`)** | **`12,580,936` (`12.581 M`)** | **`29,929,136` (`29.929 M`)** |
+
+#### 3.4.2 V4 `B6-vNext` 精确新增参数拆解（`+121,640` / `+0.98%` / `55` 张量）
+
+相对 Official B6，V4 `B6-vNext` 仅多出 **55 个可训练张量、共 `121,640` 个参数**（增幅 `+0.98%`），且全部采用零冲击热启动设计：
+
+| 新增组件 | 挂载位置 | 张量数 | 精确参数量 | 参数组成与热启动初值 |
+|---|---|---:|---:|---|
+| `spec.cmn_global_mean` | `TFMelBanks`（`gated_cmn=True`, `T_half=40`） | `1` | `+72` | 72 维可学习全局 Log-Mel 均值向量，热启动前用真实语料均值初始化 |
+| `ZeroInitFreqEncoder` | 6 个 `stage{0..5}` 各自的 `MaskedTo2d.fpe` | `12` | `+28,544` | 6 组正弦初始化 `freq_emb`（`6 × 4,608 = 27,648`）+ 6 组零初始化门控 `gate`（`64+64+128+128+256+256 = 896`） |
+| `AdaptiveLocalContext1d` | 6 个 `stage{0..5}` 各自的 `TimeContextBlock1d.local_tcm` | `42` | `+93,024` | 每级 7 张量（`dwconv` 权偏 + `MaskedBN1d` 权偏 + `pwconv` 权偏 + 零初始化 `res_scale`）；6 级依次为 `6,192 + 6,192 + 10,176 + 10,176 + 21,888 + 38,400` |
+| **新增总计** | — | **`55`** | **`+121,640`** | 占总参 `+0.98%`，零键位平移 |
+
+> **与最终权重反查的边界说明**：按 [24 号总账第 7 节](24-V4全系统红队修复与B6vNext发布总账.md) 对最终主冠军权重的反查，训练结束后 `fpe.gate` 实测幅值约 `±0.001–0.005`、`local_tcm.res_scale` 约 `±0.001–0.004`，幅度很小；因此 V4 相对 V3.2 的整体性能提升为架构、数据提纯、增强与训练配方的联合效果，独立架构净贡献仍待单变量消融确认。
+
+### 3.5 6-Stage 逐层配置与四档时长实测张量流
+
+#### 3.5.1 B6 / `B6-vNext` 6-Stage 逐层参数与步幅配置
+
+| Stage | `stages_setup` 局部 `(sf, st)` | `MaskDownConv2d` 实际 `(sf, stt)` | 入口 `(c, f)` (`MaskedTo2d`) | 降采样后 `(c, f)` | `ResBasicBlock` 块数 × `conv_exp` | 1D 瓶颈 `hC` (`4608 / red`) | V4 `local_tcm` 核长与物理窗长 |
+|---|---|---|---|---|---:|---:|---|
+| `stage0` | `(1, 1)` | `(1, 1)` | `(64, 72)` | `(64, 72)` | `3 × 3.0` (`192ch`) | `72` (`/64`) | `k=9`（`90 ms`） |
+| `stage1` | `(2, 1)` | `(2, 1)` | `(64, 72)` | `(128, 36)` | `4 × 2.0` (`256ch`) | `72` (`/64`) | `k=9`（`90 ms`） |
+| `stage2` | `(1, 2)` | `(1, 2)` | `(128, 36)` | `(128, 36)` | `5 × 2.0` (`256ch`) | `96` (`/48`) | `k=5`（`100 ms`） |
+| `stage3` | `(2, 1)` | `(2, 2)` | `(128, 36)` | `(256, 18)` | `5 × 1.0` (`256ch`) | `96` (`/48`) | `k=5`（`100 ms`） |
+| `stage4` | `(1, 2)` | `(1, 4)` | `(256, 18)` | `(256, 18)` | `4 × 0.75` (`192ch`) | `144` (`/32`) | `k=3`（`120 ms`） |
+| `stage5` | `(2, 1)` | `(2, 4)` | `(256, 18)` | `(512, 9)` | `3 × 0.5` (`256ch`) | `192` (`/24`) | `k=3`（`120 ms`） |
+
+#### 3.5.2 四档真实时长（`0.25 s` / `1.0 s` / `3.0 s` / `5.0 s`）端到端张量流实测
+
+下表由 `ReDimNet2Wrap(**b6_vnext_config()).eval()` 在 `batch=1`、`16 kHz` 下实际前向测得：
+
+| 流水线节点 | `0.25 s`（`4,000` 点） | `1.0 s`（`16,000` 点） | `3.0 s`（`48,000` 点） | `5.0 s`（`80,000` 点） |
+|---|---|---|---|---|
+| `TFMelBanks` 输出 | `(1, 72, 24)` | `(1, 72, 99)` | `(1, 72, 299)` | `(1, 72, 499)` |
+| `Stem` 输出（对齐 `time_stride=4` 得 `T₀`） | `(1, 4608, 24)` | `(1, 4608, 96)` | `(1, 4608, 296)` | `(1, 4608, 496)` |
+| `stage0` 降采样后 2D 形状（`stt=1`） | `(1, 192, 72, 24)` | `(1, 192, 72, 96)` | `(1, 192, 72, 296)` | `(1, 192, 72, 496)` |
+| `stage1` 降采样后 2D 形状（`stt=1`） | `(1, 256, 36, 24)` | `(1, 256, 36, 96)` | `(1, 256, 36, 296)` | `(1, 256, 36, 496)` |
+| `stage2` 降采样后 2D 形状（`stt=2`） | `(1, 256, 36, 12)` | `(1, 256, 36, 48)` | `(1, 256, 36, 148)` | `(1, 256, 36, 248)` |
+| `stage3` 降采样后 2D 形状（`stt=2`） | `(1, 256, 18, 12)` | `(1, 256, 18, 48)` | `(1, 256, 18, 148)` | `(1, 256, 18, 248)` |
+| `stage4` 降采样后 2D 形状（`stt=4`） | `(1, 192, 18, 6)` | `(1, 192, 18, 24)` | `(1, 192, 18, 74)` | `(1, 192, 18, 124)` |
+| `stage5` 降采样后 2D 形状（`stt=4`） | `(1, 256, 9, 6)` | `(1, 256, 9, 24)` | `(1, 256, 9, 74)` | `(1, 256, 9, 124)` |
+| `fin_wght1d`（7 路聚合） | `(1, 4608, 24)` | `(1, 4608, 96)` | `(1, 4608, 296)` | `(1, 4608, 496)` |
+| `fin_to2d` → `head` (`1×1` 卷积) | `(1, 224, 9, 24)` | `(1, 224, 9, 96)` | `(1, 224, 9, 296)` | `(1, 224, 9, 496)` |
+| `ASTP` 输出（加权均值 + 标准差） | `(1, 4032)` | `(1, 4032)` | `(1, 4032)` | `(1, 4032)` |
+| `MaskedBN1d` → `Linear` 最终向量 | `(1, 192)` | `(1, 192)` | `(1, 192)` | `(1, 192)` |
+
+### 3.6 关键设计原理拆解
+
+#### 3.6.1 `C × F ≡ 4,608` 守恒定律
+
+观察第 3.5.1 节的 `(c, f)` 演变：每当频率维减半（`sf=2`），通道数就翻倍（`c ← 2c`），因此 6 个 Stage 全程严格满足：
+
+`64 × 72 = 128 × 36 = 256 × 18 = 512 × 9 = 4,608`
+
+（在 `B6-Large` 中则是 `96 × 80 = 192 × 40 = 384 × 20 = 768 × 10 = 7,680`。）正是因为这个乘积守恒，所有 Stage 展平回 1D 后通道数完全一致，无需任何投影就能直接装进同一个 `outs` 列表里做跨层 `weigth1d` 加权求和；也无需额外计算就能在下一级里无损折回对应的 2D 频带网格。
+
+#### 3.6.2 为什么 `0.25 s` 短句在 `stage4/5` 会遇到 `89.8%` 补零，以及 V4 怎么解决
+
+从第 3.5.2 节的实测张量形状可以直接算出这个问题：
+- 一段 `0.25 s` 语音经过 `TFMelBanks` 得到 `24` 帧，到了 `stage4` 和 `stage5`（累积时间步长 `stt=4`，每帧代表 `40 ms`）时，整个时间序列**只剩 `6` 帧**。
+- 原版 `TimeContextBlock1d` 主路里的第 4 个 `ConvNeXtLikeBlock` 卷积核长度固定为 `k=59`（且 `padding=same`），在 `stt=4` 时对应 `2.36 s` 的物理窗口。把这个 `59` 格长的卷积核居中压在只有 `6` 帧的序列上，每帧有效采样只有 `6` 个位置，其余 `53` 个位置全是补零，**补零占比高达 `53 / 59 = 89.8%`**。
+- **V4 `B6-vNext` 的解法（热启动兼容）**：在不改动原有 4 个大核键位的前提下，在每个 `TimeContextBlock1d` 里并联一条 `AdaptiveLocalContext1d`（`local_tcm`）深度可分离短窗分支，按累积步幅 `stt` 动态定核——`stt=1 → k=9 (90 ms)`、`stt=2 → k=5 (100 ms)`、`stt=4 → k=3 (120 ms)`。这样哪怕在 `0.25 s` 的 `stage4/5`（6 帧）上，局部核 `k=3` 也能完整落在真实语音帧内。
+- **V4 `B6-Large` 的解法（从头训练）**：启用 `block_1d_type=v2_conv+att`，直接进入 `TimeContextBlock1dV2`，通过 `_scale_kernels_by_stride(time_stride)` 把主路 4 个核 `[7, 19, 31, 59]` 按 `stt` 等比缩小为奇数核，不再需要额外旁路（因此 `b6_large_config` 默认 `adaptive_tcm=False`）。
+
+#### 3.6.3 前端 `fix_mel_grid` 与 `Gated CMN`
+
+- **`fix_mel_grid=True`**（`redimnet2/layers/features_tf.py`）：旧实现用 `np.linspace(0, sr // 2, nfft)` 估算 DFT 频点，导致相邻频格偏大、在 Nyquist 边界产生 `31.25 Hz` 漂移；开启后改为精确物理频点 `k × sr / (2 × nfft)`，消除高频滤波错位。
+- **`gated_cmn=True`**（`T_half=40` 帧，即 `0.40 s`）：常规 CMN 直接减去整句自身均值，句子够长（`>=3 s`）时能去信道偏置，但遇到 `0.25 s` 单音节短句时会把说话人本身的静态共振峰包络一并减掉。门控 CMN 用权重 `g = T / (T + 40)` 把句内均值与可学习全局语料均值 `cmn_global_mean` 混合：短句更多减去全局基线以保留静态声道特征，长句自动平滑过渡到常规 CMN。
+
+#### 3.6.4 `ASTP` 全局上下文注意力机制
+
+`head` 输出 `[B, 224, 9, T₀]`，进入 `ASTP`（`redimnet2/layers/poolings.py`）先展平为 `[B, 2016, T₀]`。在开启 `global_context_att=True` 时，每一帧不是孤立打分，而是先在真实有效帧上计算整句的全局均值与无偏标准差，与当前帧特征沿通道维拼成 **`3 × 2,016 = 6,048` 维**，再依次通过 `Conv1d(6048→128, 1) → Tanh → Conv1d(128→2016, 1) → Softmax` 为每个通道的每一帧生成注意力权重。最后在 FP32 下用两遍中心方差公式算出加权均值与加权标准差并拼接成 `[B, 4032]`，避免半精度下 `E[x²] - E[x]²` 引起的数值抵消。
+
+#### 3.6.5 零冲击热启动契约（`load_warmstart_b6_vnext`）
+
+从已训好的旧 B6 或 V3.2 权重热启动到 V4 `B6-vNext` 时，必须保证第 0 步前向输出不发生剧烈跳变：
+- **零键位平移**：`ZeroInitFreqEncoder` 挂在 `MaskedTo2d.fpe` 内部、`AdaptiveLocalContext1d` 挂在 `TimeContextBlock1d.local_tcm` 内部，原有 `stage{0..5}` 的顺序层编号完全不变。
+- **零初值门控**：`ZeroInitFreqEncoder.gate` 与 `AdaptiveLocalContext1d.res_scale` 均初始化为全 `0`，热启动第 0 步两条新分支对隐状态贡献严格为 `0`。
+- **严格校验与维数扩展**：`load_warmstart_b6_vnext(..., strict_check=True)` 会校验旧权重没有多余键，且缺失键**只能**属于 `spec.cmn_global_mean`、`.fpe.`、`.local_tcm.`（以及 `keep_new_mel_grid=True` 时保留新频格的 `spec.torchfbank.2.melbanks_pt`）；若目标 `embed_dim` 从 `192` 扩到 `256`，则前 192 行原样拷贝、多出的 64 行按极小幅度（默认 `1e-3`）初始化。
+
+### 3.7 掩码契约：三处要同时成立
 
 这是全仓最容易改错的地方。传 `lengths` 之后，掩码要一路穿到池化，任何一处漏掉都会静默改变结果（不是报错）。
 
 | 环节 | 位置 | 职责 |
 |---|---|---|
-| 生成 | `layers/masking.py:43-77` `make_sample_mask` | `(B,)` 真实采样点数 → `(B,1,T)` 的 0/1 掩码 |
-| 前端 | `layers/features.py:222`、`features_tf.py:449` 的 `forward(x, mask=None)` | 归一化、预加重、均值统计都只在真实样本上算 |
-| 骨干入口 | `redimnet2.py:461-472` | 时间维统一**截断**到 `time_stride` 整数倍；掩码同步截（用 `...` 保留最后一维） |
-| 下采样 | `layers/masking.py:147-162` `downsample_frame_mask`、`:218-238` `MaskDownConv2d`、`:239-267` `MaskResample` | 每次时间步长变化时掩码跟着变 |
-| 归一化 | `layers/masking.py:268-298` `MaskedGroupNorm` | 组归一化只用真实帧 |
-| 池化 | `layers/poolings.py:176-241` | 上下文均值/方差、注意力 logits、加权矩都排除补零帧 |
-| 截断一致性 | `redimnet2.py:650-670` | `Wrap.forward` 提前把 `(x, mask)` 一起截到 `time_stride` 整数倍，避免骨干里两条分支帧数不同 |
+| 生成 | `layers/masking.py` `make_sample_mask` | `(B,)` 真实采样点数 → `(B, 1, T)` 的 0/1 掩码 |
+| 前端 | `layers/features.py`、`layers/features_tf.py` 的 `forward(x, mask=None)` | 归一化、预加重、均值与门控 CMN 统计都只在真实样本上算 |
+| 骨干入口 | `redimnet2/redimnet2.py` `ReDimNet2.forward` | 时间维统一**截断**到 `time_stride` 整数倍；掩码同步截（用 `...` 保留最后一维） |
+| 下采样与上采样 | `layers/masking.py` `downsample_frame_mask`、`MaskDownConv2d`、`MaskResample` | 每次时间步长变化时掩码同步缩放 |
+| 归一化 | `layers/masking.py` `MaskedBatchNorm{1,2}d`、`MaskedGroupNorm` | 批归一化与组归一化只统计真实帧 |
+| 池化 | `layers/poolings.py` `ASTP.forward` | 上下文均值/方差、注意力 logits（补零处置 `-inf`）、加权矩都排除补零帧 |
+| 截断一致性 | `redimnet2/redimnet2.py` `ReDimNet2Wrap.forward` | 提前把 `(x, mask)` 一起截到 `time_stride` 整数倍，避免骨干里两条分支帧数不同 |
 
-代码注释里记了两个坑，接手时需要知道：
+代码注释与回归测试记录了两条重要边界：
 
-1. **“传了 `lengths`”不等于“和逐条推理逐位相同”**。只要批里有补零，边界帧会进入卷积感受野，余弦会掉到 0.92–0.98（`redimnet2.py:444-453` 的实测记录；`tests/test_varlen_masking.py` 记的是下限）。写成“等于 1.0”与这条实测不符。
-2. **补零却不传 `lengths`** 是错误用法，同一说话人的余弦会掉到 0.325 量级（`tests/test_varlen_masking.py:74`）。
+1. **“传了 `lengths`”不等于“和逐条推理逐位相同”**。只要批里有补零，边界帧会进入卷积感受野，余弦会落在 `0.92–0.98`（`redimnet2/redimnet2.py` 实测记录与 `tests/test_varlen_masking.py` 下限），不能写成 `1.0`。
+2. **补零却不传 `lengths`** 是错误用法，同一说话人的余弦会掉到 `0.325` 量级（`tests/test_varlen_masking.py`）。
 
-### 3.4 池化与分类头
+### 3.8 池化、训练分类头与推理导出边界
 
-| 模块 | 位置 | 作用 |
+| 模块 | 位置 | 作用与阶段边界 |
 |---|---|---|
-| `ASTP` | `layers/poolings.py:147-241` | 注意力加权均值 + 加权标准差；`mask_aware=True`；无掩码支用 `torch.var`（无偏），有掩码支把有偏矩换算成无偏，两路对齐（`:194-211`） |
-| `TAP`/`TMAP`/`TSDP`/`TSTP`/`MHASTP`/`MQMHASTP` | 同文件 `:30/53/79/99/244/318` | 其它池化，配方可换 |
-| 分类头 | **不在 `redimnet2/`**，在 `applications/speaker_rec/wespeaker_lite/models/projections.py` | 训练期的大间隔分类器与损失，推理时丢弃 |
+| `ASTP` | `redimnet2/layers/poolings.py` | 默认注意力统计池化，支持 `mask_aware=True` 与 FP32 两遍中心方差，有/无掩码两路均按无偏方差对齐 |
+| `TAP`/`TMAP`/`TSDP`/`TSTP`/`MHASTP`/`MQMHASTP` | `redimnet2/layers/poolings.py` | 其它可选池化，配方可替换 |
+| 训练期分类头与域约束 | `applications/speaker_rec/wespeaker_lite/models/projections.py` 与 `tools/varlen_train/` | 不属于 `redimnet2/`。三语料官方配方使用 `SphereFace2`；V4 `B6-vNext` 正式训练使用 `SphereFace2` + `K=2` LSE Soft-SubCenter（`328,190` 有效子中心模板）+ `Domain GRL (0.05)` + `类心域均值正交化 (1.5)`（训练栈亦支持 `SubCenter ArcFace` 等其他投影头） |
+| 推理期导出产物 | `scripts/export_onnx_v4.py` | **完全卸载训练分类头与域对抗分支**，只导出 `TFMelBanks + ReDimNet2 + ASTP + MaskedBN1d + Linear`；产出 ONNX opset 17（含 19 个原生 `LayerNormalization` 节点）并编译为 A800 `sm_80` FP32 TensorRT 引擎（3 s 推理 `p50 = 7.682 ms`，4/4 严格数值验收通过，详见 [24 号总账](24-V4全系统红队修复与B6vNext发布总账.md)） |
 
-这条边界的作用是：`redimnet2/` 到 embedding 为止；**“embedding 之后算什么损失”属于训练栈**。所以导出的推理权重里没有 `projection.*`，训练检查点里有（见第 4 节的损失一行）。
+这条边界的作用很明确：`redimnet2/` 到 embedding 为止，**“embedding 之后算什么损失”属于训练栈**。导出的推理权重、ONNX 与 TensorRT 引擎里不含 `projection.*` 或域判别器，训练检查点里才有。
 
 ---
 
@@ -492,7 +662,7 @@ PTN 的 models/model_115.pt（650,778,662 B，sha 65497b6a…）
 
 | 你想知道 | 先看 |
 |---|---|
-| 模型怎么从波形出向量 | `redimnet2/redimnet2.py:611-686` + `layers/poolings.py:147-241` |
+| 模型怎么从波形出向量、三代参数与张量流 | 本文第 3 节、`redimnet2/redimnet2.py`、`redimnet2/v4_configs.py`、`layers/poolings.py` |
 | 变长批处理为什么结果不完全一致 | `redimnet2/redimnet2.py:444-453`、`docs/08-变长训练与长度分桶.md` |
 | 训练为什么卡住/不收敛 | `train.py:371-390`（步数断言）、`:616-647`（学习率与间隔）、`executor.py:213-289` |
 | 检查点能不能续训 | `utils/checkpoint.py:31-101`；**四键齐不齐**比 SHA 更重要 |
@@ -510,7 +680,7 @@ PTN 的 models/model_115.pt（650,778,662 B，sha 65497b6a…）
 
 | 项 | 状态 |
 |---|---|
-| B0–B6 各自参数量 | 未复算。旧版本文档里的参数量表属估算，本次没有构造模型统计 |
+| B0–B6 及 V4 各自参数量 | **B6 三代已实测精确复算**（Official B6 `12,459,296`、V4 `B6-vNext` `12,580,936`、V4 `B6-Large` `29,929,136`，见第 3.4 节）；历史旧档 `B0–B5` 未逐一实例化复算，仍沿用上游论文表 |
 | 训练能否在本机复跑 | 未验证。本次只读代码与静态结构，没有启动训练 |
 | 标注系统的 GPU 行为 | 未验证。本文依据源码、合同与仓库内报告，没有执行 GPU |
 | `tools/open_annotation/legacy_snapshots/production_20261025/` 的 23 个文件与当前模块的差异原因 | 只确认“有差异”（17 个同名文件中 9 个字节不同），没有逐个溯源；该目录 README 说四个部署差异是 `ENGINE.md`、`gpu_launch.py`、`gpu_vendor/resources.py`、`gpu_vendor_provenance.json` |

@@ -10,7 +10,7 @@
 **论文**：[ReDimNet2: Scaling Speaker Verification via Time-Pooled Dimension Reshaping](https://arxiv.org/abs/2603.11841)（Interspeech 2026）
 任务本身很简单：把一段语音变成一个固定长度的「说话人向量」，再用余弦相似度判断两段语音是不是同一个人。
 
-本索引最后修订：2026-12-22。这一版按真实性审计的结果修掉 `docs/` 里的假断言，并建立了防漂机制：易变事实只写在自动生成的 [STATUS.md](STATUS.md)，其余文档写“用这条命令查”。规则与逐篇可信度见 [18 号文档](18-文档索引与状态.md)。
+本索引最后修订：2026-12-29。这一版按真实性审计的结果修掉 `docs/` 里的假断言，并建立了防漂机制：易变事实只写在自动生成的 [STATUS.md](STATUS.md)，其余文档写“用这条命令查”。规则与逐篇可信度见 [18 号文档](18-文档索引与状态.md)。
 
 ---
 
@@ -52,7 +52,7 @@ LM 已经跑过了。2026-11-06 收口时各篇文档都写「已提交、排队
 | 文档 | 解决什么问题 / 什么时候读 | 状态 |
 |---|---|---|
 | [01 背景与动机](01-background.md) | 说话人验证在做什么、EER 怎么读、波形怎么变成 Mel 频谱。刚接触这个方向时先读它 | 现行 |
-| [02 网络结构](02-architecture.md) | 仓库分层与数据流、时间池化、ASTP、B0–B6 的差别。想知道模型为什么这样设计时读 | 现行（2026-11-08 整篇重写） |
+| [02 网络结构](02-architecture.md) | 仓库分层、ReDimNet2（Official B6 / V4 `B6-vNext` / `B6-Large`）端到端与单 Stage Mermaid 架构图、实测精确参数表、4 档时长张量流、`C×F≡4,608` 与短句 `89.8%` 补零原理、ASTP 及掩码契约。想看懂模型怎么运作时读 | 现行（2026-12-29 实测架构升级） |
 | [03 代码地图](03-code-walkthrough.md) | 每个文件对应哪个概念；变长批量与逐条推理的真实差距。准备读或改代码前读 | 现行 |
 | [06 术语表与 FAQ](06-glossary-faq.md) | 缩写、常见误解、`-eer-8s` 与官方表的口径差。遇到看不懂的词或数字时查 | 大部分现行；Q14 的「能续训」对本次 LM 不适用 |
 
@@ -185,7 +185,7 @@ with torch.no_grad():
 
 | 文档 | 主要代码 |
 |---|---|
-| 02 网络结构 | `redimnet2/redimnet2.py`、`redimnet2/layers/redim_structural.py`、`layers/blocks.py` |
+| 02 网络结构 | `redimnet2/redimnet2.py`、`redimnet2/v4_configs.py`、`redimnet2/layers/{features_tf,redim_structural,blocks,resblocks,poolings,masking}.py` |
 | 03 代码地图 | `redimnet2/layers/*`、`hubconf.py`、`scripts/eval_*.py` |
 | 04 训练流程 | `applications/speaker_rec/wespeaker_lite/**` |
 | 05 配方 | `applications/speaker_rec/examples/**/recipes/**` |

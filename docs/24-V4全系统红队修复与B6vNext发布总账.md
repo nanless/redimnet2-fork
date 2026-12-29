@@ -33,11 +33,12 @@ V4 在 `varlen_v3_index`（六域 `13,817,977` 行、`154,279` 活跃类）之�
 
 ## 3. Route 3：`B6-vNext` 架构与训练物理（`t-20261217071410-j2zvd`）
 
-- **零冲击热启动架构（`redimnet2/v4_configs.py`）**：保持 `F=72, C=64, embed_dim=192` 与 B6 键位 1:1 对齐，从 `varlen_v32_adult_child_lm/model_ep3.pt` 热启动，新增 4 项原生可导出改进：
-  1. `gated_cmn`（`cmn_half_frames=40.0` + 可学习全局均值，避免极短窗减均值抹掉声道静态特征）；
-  2. `fix_mel_grid`（修正 Mel 滤波器频带边界）；
-  3. `use_freq_pos_enc="zero_init"`（零初始化频率位置编码，热启动第 0 步零扰动）；
-  4. `adaptive_tcm`（步幅自适应局部时序上下文模块）及原生 `nn.LayerNorm` 导出兼容（ONNX opset 17 直接生成 19 个原生 `LayerNormalization` 节点）。
+- **零冲击热启动架构（`redimnet2/v4_configs.py`）**：保持 `F=72, C=64, embed_dim=192`（`C×F≡4,608`）与 B6 键位 1:1 对齐，从 `varlen_v32_adult_child_lm/model_ep3.pt` 热启动；实测总参数量 **`12,580,936`**（`12.581 M`），相对 Official B6（`12,459,296`）精确新增 **`+121,640`（`+0.98%`，`55` 张量）**，包含 4 项原生可导出改进：
+  1. `gated_cmn`（`cmn_half_frames=40.0` + 可学习全局均值 `spec.cmn_global_mean`，`+72` / 1 张量，避免极短窗减均值抹掉声道静态特征）；
+  2. `fix_mel_grid`（修正 Mel 滤波器频带边界，消除 `31.25 Hz` Nyquist 频格漂移，零新增参数）；
+  3. `use_freq_pos_enc="zero_init"`（6 级 `MaskedTo2d` 内置 `ZeroInitFreqEncoder`，`+28,544` / 12 张量，零初始化门控保证热启动第 0 步零扰动）；
+  4. `adaptive_tcm`（6 级 `TimeContextBlock1d` 并联 `AdaptiveLocalContext1d`，`+93,024` / 42 张量，`stt=1/2/4` 分别取 `k=9/5/3` 缓解短句深层 `k=59` 的 `89.8%` 补零）及原生 `nn.LayerNorm` 导出兼容（ONNX opset 17 直接生成 19 个原生 `LayerNormalization` 节点）。
+  - 完整端到端与单 Stage Mermaid 架构图、Official B6 / `B6-vNext` / `B6-Large`（`29,929,136`）分模块实测参数表与四档时长（`0.25s/1.0s/3.0s/5.0s`）张量流见 [02 号架构文档第 3 节](02-architecture.md#3-第-0-层redimnet2-模型库)。
 - **分类头与域不变物理**：清除 `218k` 速度扰动幽灵子中心，启用 `K=2` LSE Soft-SubCenter（`subcenter_tau=0.10`、`subcenter_div_weight=0.05`）、解析平衡点 `--auto-init-bias`、渐进间隔 `--margin-start 0.25 -> --margin-base 0.35`（`margin_ramp_frac=0.20`）+ `v4_bucket` 分桶间隔，以及 **Domain GRL（`0.05`）+ Domain-Mean Orthogonalization（`1.5`）**（保护 `Vox1-B` / 跨语种鲁棒性）。
 - **16×A800 正式训练观测（`launch_v4_b6vnext_16gpu.sh`，任务 `t-20261217071410-j2zvd`）**：
   - 4 epoch × 2,000 steps = **`8,000` 步**，`peak_lr=4e-4 -> min_lr=1e-5`（`warmup=400`，`head_lr_mult=2.0`），分体梯度裁剪（backbone `8.0` / head `12.0`）、`SyncBN 1D`、`grad_accum=2`、`--no-bn-freeze`、`ema_v4`（`decay=0.9975` 直接拷贝 BN buffer）、六域配比 `0.22,0.38,0.12,0.08,0.15,0.05`；
