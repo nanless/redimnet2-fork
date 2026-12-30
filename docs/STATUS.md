@@ -10,17 +10,14 @@
 
 ## 1. 仓库
 
-- 完整 HEAD：`ec7a8bc4cc4cd756b57b39f327fccf250f915fa4`
+- 完整 HEAD：`32f71ad649b732ea10c2c7cabdfe993796d53c62`
 - 当前分支：`main`
-- 顶端提交：`ec7a8bc 2026-12-24 16:07:03 +0000 chore: commit local source code and documentation improvements`
-- 未提交改动：5 项（`git status --porcelain | wc -l`；若本文件刚被改，会把自己算进去）
+- 顶端提交：`32f71ad 2026-12-29 09:08:51 +0000 docs: 实测升级 ReDimNet2 架构文档（Mermaid 端到端/单 Stage 图、三代精确参数表与四档时长张量流）`
+- 未提交改动：2 项（`git status --porcelain | wc -l`；若本文件刚被改，会把自己算进去）
 
 ```
- M README.md
  M docs/02-architecture.md
- M docs/18-文档索引与状态.md
- M docs/24-V4全系统红队修复与B6vNext发布总账.md
- M docs/README.md
+ M docs/03-code-walkthrough.md
 ```
 
 复核：`git rev-parse HEAD`、`git log -1 --format='%h %ad %s'`、`git status --porcelain | wc -l`

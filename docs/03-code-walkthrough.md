@@ -23,24 +23,25 @@
 
 ---
 
-## 2. `redimnet2/`：模型库（12 个文件，3,674 行）
+## 2. `redimnet2/`：模型库（13 个文件，4,559 行）
 
 ### 2.1 文件职责
 
 | 文件 | 行数 | 职责 | 关键定义（行号） |
 |---|---:|---|---|
 | `__init__.py` | 53 | 对外加载：下载权重、自描述实例化、`eval()` | `load_custom`（18）、`from_pretrained`（38）、`redimnet2`（42）、`ReDimNet2` 兼容壳（50） |
-| `redimnet2.py` | 688 | 骨干装配 + 前端 + 池化 + 投影 | `FreqEncoder`（50）、`_parse_agg_gnorm`（83）、`ReDimNet2`（131）、`ReDimNet2.build`（208）、`run_stage`（395）、`forward`（423）、`ReDimNet2Wrap`（508）、`Wrap.forward`（611）、`ReDimNet2Custom`（687） |
-| `layers/redim_structural.py` | 138 | 2D↔1D 维度重塑与多路加权 | `to1d`（33）、`to2d`（40）、`MaskedTo1d`（77）、`MaskedTo2d`（93）、`weigth1d`（109） |
-| `layers/masking.py` | 348 | 掩码生成、传递、归一化与零化 | `make_sample_mask`（43）、`frame_count`（83）、`downsample_frame_mask`（147）、`MaskDownConv2d`（218）、`MaskResample`（239）、`MaskedGroupNorm`（268）、`rezero`（299） |
-| `layers/blocks.py` | 371 | 2D 卷积块与 1D 时间上下文块 | `ConvBlock2d`（17）、`build_internal_1d_tcm_block`（74）、`TimeContextBlock1d`（168）、`SymmetricalDWMixer`（207）、`TimeContextBlock1dV2`（284） |
+| `redimnet2.py` | 751 | 骨干装配 + 前端 + 池化 + 投影 | `FreqEncoder`（53）、`ZeroInitFreqEncoder`（71）、`_parse_agg_gnorm`（117）、`ReDimNet2`（165）、`ReDimNet2.build`（246）、`run_stage`（437）、`forward`（469）、`ReDimNet2Wrap`（547）、`Wrap.forward`（662）、`ReDimNet2Custom`（750） |
+| `v4_configs.py` | 284 | B6 三代配置构造与 V4 热启动加载 | `b6_legacy_config`（40）、`b6_vnext_config`（73）、`b6_large_config`（108）、`load_warmstart_b6_vnext`（172）、`estimate_speech_logmel_mean`（263） |
+| `layers/redim_structural.py` | 145 | 2D↔1D 维度重塑与多路加权 | `to1d`（33）、`to2d`（40）、`MaskedTo1d`（77）、`MaskedTo2d`（93）、`weigth1d`（116） |
+| `layers/masking.py` | 567 | 掩码生成、传递、归一化与零化 | `make_sample_mask`（43）、`frame_count`（83）、`downsample_frame_mask`（147）、`MaskDownConv2d`（220）、`MaskResample`（241）、`MaskedBatchNorm1d`（385）、`MaskedBatchNorm2d`（394）、`MaskedGroupNorm`（486）、`rezero`（518） |
+| `layers/blocks.py` | 436 | 2D 卷积块与 1D 时间上下文块 | `ConvBlock2d`（17）、`build_internal_1d_tcm_block`（74）、`AdaptiveLocalContext1d`（168）、`TimeContextBlock1d`（211）、`SymmetricalDWMixer`（266）、`TimeContextBlock1dV2`（349） |
 | `layers/attention.py` | 462 | 注意力与 Transformer 层 | `RotaryEmbedding`（28）、`MultiHeadAttention`（60）、`TransformerEncoderLayer`（285）、`StableTransformerEncoderLayer`（352）、`TransformerEncoderLayerV2`（404） |
-| `layers/convnext.py` | 161 | ConvNeXt 风格块与权重标准化卷积 | `WSConv2d`（67）、`WSConv1d`（74）、`ConvNeXtLikeBlock`（89） |
-| `layers/resblocks.py` | 131 | 基础残差块与频率维 SE | `fwSEBlock`（43）、`ResBasicBlock`（68） |
-| `layers/features.py` | 260 | torchaudio 路线声学前端 | `NormalizeAudio`（35）、`PreEmphasis`（56）、`FbankAug`（77）、`MelBanks`（135）、`STFT` |
-| `layers/features_tf.py` | 571 | 纯 torch 时频前端（可学习/固定 DFT） | `get_filterbanks`（52）、`SpectralFeaturesTF`（86）、`TFMelBanks`（397）、`TFSpectrogram`（479） |
-| `layers/poolings.py` | 391 | 帧级 → 段级池化 | `TAP`（30）、`TMAP`（53）、`TSDP`（79）、`TSTP`（99）、`ASTP`（147）、`MHASTP`（244）、`MQMHASTP`（318） |
-| `layers/layernorm.py` | 100 | 通道在前/在后的 LayerNorm | `LayerNorm`（34）、`MaskedLayerNorm`（70） |
+| `layers/convnext.py` | 170 | ConvNeXt 风格块与权重标准化卷积 | `WSConv2d`（67）、`WSConv1d`（74）、`ConvNeXtLikeBlock`（89） |
+| `layers/resblocks.py` | 157 | 基础残差块与频率维 SE | `fwSEBlock`（45）、`ResBasicBlock`（79） |
+| `layers/features.py` | 273 | torchaudio 路线声学前端 | `NormalizeAudio`（36）、`PreEmphasis`（57）、`FbankAug`（78）、`MelBanks`（136） |
+| `layers/features_tf.py` | 745 | 纯 torch 时频前端（可学习/固定 DFT + 门控 CMN） | `get_filterbanks`（53）、`SpectralFeaturesTF`（94）、`MaskedSpecAug`（405）、`TFMelBanks`（494）、`TFSpectrogram`（651） |
+| `layers/poolings.py` | 395 | 帧级 → 段级池化 | `TAP`（30）、`TMAP`（53）、`TSDP`（79）、`TSTP`（99）、`ASTP`（147）、`MHASTP`（248）、`MQMHASTP`（322） |
+| `layers/layernorm.py` | 121 | 通道在前/在后的 LayerNorm | `LayerNorm`（34）、`MaskedLayerNorm`（80）、`set_native_layernorm_`（114） |
 
 ### 2.2 `redimnet2.py` 逐段
 

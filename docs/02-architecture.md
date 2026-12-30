@@ -104,34 +104,40 @@ L0 模型库        redimnet2/  （只依赖 torch / torchaudio / numpy，不认
 
 ### 3.2 端到端数据流与训练/推理分流
 
-ReDimNet2 的核心思路并不复杂：语音频谱是一张二维图（频率轴 × 时间轴），**2D 卷积**擅长提取局部频带纹路和共振峰结构，**1D 序列模块**擅长跨很长时间捕捉说话人的整体韵律与长期声道特征。传统网络往往把 2D 和 1D 简单串成前后两半，而 ReDimNet2 在 6 个 Stage 里反复把张量在 2D `[B, c, f, T]` 和 1D `[B, C×F, T]` 之间无损变形，同时利用**时间下采样（Time-Pooled）**把计算量集中在压缩后的时间轴上，最后再用 `MaskResample` 还原到同一时间基准 `T₀` 做跨 Stage 软加权聚合。
+ReDimNet2 的核心思路并不复杂：语音频谱是一张二维图（频率轴 × 时间轴），**2D 卷积**擅长提取局部频带纹路和共振峰结构，**1D 序列模块**擅长跨很长时间捕捉说话人的整体韵律与长期声道特征。传统网络往往把 2D 和 1D 简单串成前后两半，而 ReDimNet2 维护一个统一时间基准 `T₀` 的**共享 1D 公共特征池 `outputs_1d`**（每个元素形状均为 `[B, 4608, T₀]`）。`stage0` 到 `stage5` 之间**没有直接的 2D 前向直连**，而是顺序循环 6 轮：每级通过 `weigth1d` 从 `outputs_1d` 读入此前全部特征，在 2D 降采样后的紧凑时间轴上完成卷积与 1D 上下文建模，再用 `MaskResample` 还原回 `T₀` 追加进 `outputs_1d`，最后由 `fin_wght1d` 一次性融合全部 7 路（`stem` 与 6 个 Stage）。
 
 下面这张图展示现役主冠军 **V4 `B6-vNext`** 从原始波形到 192 维向量的完整路径，以及训练期附加头与推理期导出的清晰边界：
 
 ```mermaid
 flowchart TD
-    WAV["16 kHz 单声道波形 [B, T_wav] (可选 lengths 掩码)"]
-    MEL["TFMelBanks: win=400(25ms) / hop=160(10ms) / nfft=512 / 72-Mel (20-7600Hz) / fix_mel_grid + Gated CMN (T_half=40)"]
-    ALIGN["时间维截断至 time_stride=4 的整数倍 T0 -> [B, 1, 72, T0]"]
-    STEM["Stem: Conv2d(1->64, 3x3, same) + LayerNorm(64) + to1d + MaskedGroupNorm -> [B, 4608, T0]"]
-    STAGES["6 级循环 stage0..stage5 (每级: weigth1d -> 2D下采样与ResBasicBlock -> 1D时空上下文 -> 上采样回 T0)"]
-    FINW["fin_wght1d: 7 路多尺度软加权聚合 (Stem + stage0..5) -> [B, 4608, T0]"]
-    HEAD["fin_to2d [B, 512, 9, T0] -> head Conv2d(512->224, 1x1) -> 展平 [B, 2016, T0]"]
-    ASTP["ASTP 池化: 拼全局均值/标准差成 6048 维 -> Conv1d(6048->128)->Tanh->Conv1d(128->2016)->Softmax -> [B, 4032]"]
-    EMB["MaskedBatchNorm1d(4032) -> Linear(4032->192) -> 192-D 说话人向量"]
+    WAV["16 kHz 单声道波形 [B, T_wav]"]
+    MEL["TFMelBanks: 72-Mel + Gated CMN"]
+    ALIGN["截断时间维至 time_stride=4 整数倍 T0"]
+    STEM["Stem: 3x3 卷积 + LN + to1d + MaskedGN"]
+    POOL["共享 1D 特征池 outputs_1d [B, 4608, T0]"]
+    STAGE["Stage i=0..5 顺序循环 (2D↔1D，无 2D 直连)"]
+    FINW["fin_wght1d: 融合全部 7 路 [B, 4608, T0]"]
+    HEAD["fin_to2d -> head 1x1 -> [B, 2016, T0]"]
+    ASTP["ASTP 全局上下文池化 -> [B, 4032]"]
+    EMB["MaskedBN1d -> Linear -> 192D 向量"]
 
-    WAV --> MEL --> ALIGN --> STEM --> STAGES --> FINW --> HEAD --> ASTP --> EMB
+    WAV --> MEL --> ALIGN --> STEM
+    STEM -->|"初始写入第 1 路"| POOL
+    POOL -->|"weigth1d 读前 i+1 路"| STAGE
+    STAGE -->|"还原至 T0 后 append (6 轮)"| POOL
+    POOL -->|"读齐 7 路 (Stem+stage0..5)"| FINW
+    FINW --> HEAD --> ASTP --> EMB
 
-    subgraph TRAIN_BRANCH["训练期附加模块 (applications/speaker_rec 与 tools/varlen_train，推理导出时完全卸载)"]
+    subgraph TRAIN_BRANCH["训练期分支 (推理导出时完全卸载)"]
         direction TB
-        SF2["SphereFace2 分类头: K=2 LSE Soft-SubCenter (164,095 类 x 2 = 328,190 有效模板，清 218k 幽灵子中心)"]
-        GRL["域不变约束: Domain GRL (权重 0.05) + 类心域均值正交化 (权重 1.5)"]
+        SF2["SphereFace2 K=2 (328,190 子中心)"]
+        GRL["Domain GRL (0.05) + 域正交化 (1.5)"]
     end
 
-    subgraph INFER_BRANCH["推理期导出路径 (scripts/export_onnx_v4.py 与 TensorRT)"]
+    subgraph INFER_BRANCH["推理期导出路径"]
         direction TB
-        ONNX["ONNX opset 17 (纯骨干+前端，含 19 个原生 LayerNormalization 节点)"]
-        TRT["A800 sm_80 FP32 TensorRT 引擎 (4/4 严格通过，3s 推理 p50 = 7.682 ms)"]
+        ONNX["ONNX opset 17 (纯骨干，19 个原生 LN)"]
+        TRT["A800 FP32 TRT (3s p50 = 7.682 ms)"]
         ONNX --> TRT
     end
 
@@ -140,48 +146,53 @@ flowchart TD
     EMB --> ONNX
 ```
 
+前端与主干的关键超参：声学前端采用 `win=400`（`25 ms`）、`hop=160`（`10 ms`）、`nfft=512`、`72-Mel`（`20–7600 Hz`），V4 开启 `fix_mel_grid` 与 `gated_cmn`（`T_half=40`）；骨干末尾 `fin_to2d` 将 `[B, 4608, T₀]` 还原为 `[B, 512, 9, T₀]` 后经 `head`（`Conv2d(512→224, 1×1)`）展平为 `[B, 2016, T₀]` 送入 `ASTP`（拼接全局均值与标准差得 `6,048` 维再打注意力权重）。
+
 配置默认值位于 `ReDimNet2Wrap.__init__` 签名（`redimnet2/redimnet2.py`）：`F=72`、`C=24`、`embed_dim=192`、`pooling_func=ASTP`、`feat_type=pt`、`global_context_att=True`、`hop_length=160`。正式 B6 配方将其覆盖为 `C=64`、`out_channels=224`、`return_2d_output=True`、`agg_gnorm=True`、`feat_type=tf`；V4 `B6-vNext` 在此基础上以可选开关启用 `fix_mel_grid=True`、`gated_cmn=True`、`use_freq_pos_enc=zero_init` 与 `adaptive_tcm=True`。
 
 ### 3.3 单个 Stage 内部微解剖：2D↔1D 变身与 `TimeContextBlock1d`
 
-骨干里的 `stage0` 到 `stage5` 遵循同一套 7 步结构。每个 Stage 的入口都会读取之前所有阶段（含 `stem`）保留在 `T₀` 分辨率上的 1D 特征，完成一轮“2D 降采样与残差提取 → 1D 多尺度时间建模 → 上采样回到 `T₀`”，再把结果追加进特征列表供后续 Stage 与最终 `fin_wght1d` 读取：
+骨干里的 `stage0` 到 `stage5` 遵循同一套 7 步结构。每个 Stage 的入口都会从公共特征池 `outputs_1d` 读取之前所有阶段（含 `stem`）保留在 `T₀` 分辨率上的 1D 特征，完成一轮“2D 降采样与残差提取 → 1D 多尺度时间建模 → 上采样回到 `T₀`”，再把结果追加进 `outputs_1d` 供后续 Stage 与最终 `fin_wght1d` 读取：
 
 ```mermaid
 flowchart TD
-    IN["历史特征列表 outs: N 路 [B, 4608, T0]"]
-    S1["1. weigth1d: 逐通道 Softmax 软加权融合 N 路历史特征 -> [B, 4608, T0]"]
-    S2["2. MaskedTo2d (+ V4 ZeroInitFreqEncoder): 无损重塑为 [B, c, f, T0]，叠加 gate * freq_emb"]
-    S3["3. MaskDownConv2d: kernel=stride=(sf, stt)，降频 f->f/sf、降时 T0->T0/stt、通道扩至 sf*c*conv_exp"]
-    S4["4. N 个 ResBasicBlock (+ conv_exp!=1 时 1x1 卷积投影回 c): 分组 3x3 + 1x1 逐点 + MaskedBN2d + ReLU"]
-    S5["5. MaskedTo1d: 无损展平回 1D [B, 4608, T0/stt] (恒满足 c*f = 4608)"]
+    IN["共享 1D 特征池 outputs_1d: 前 N 路 [B, 4608, T0]"]
+    S1["1. weigth1d: 沿路径维 Softmax 逐通道加权求和 -> [B, 4608, T0]"]
+    S2["2. MaskedTo2d (+ V4 ZeroInitFreqEncoder): 重塑 [B, c, f, T0]，加 gate*freq_emb"]
+    S3["3. MaskDownConv2d: kernel=stride=(sf, stt)，输出 [B, sf*c*exp, f/sf, T0/stt]"]
+    S4["4. N 个 ResBasicBlock (use_fwSE=False) + exp!=1 时 1x1+BN 压回 c"]
+    S5["5. MaskedTo1d: 无损展平回 1D [B, 4608, T0/stt] (恒有 c*f=4608)"]
 
-    subgraph S6["6. TimeContextBlock1d (1D 时间上下文建模，含残差连接)"]
+    subgraph S6["6. TimeContextBlock1d (外层 4608 维残差跳跃)"]
         direction TB
-        RED["red_dim_conv: Conv1d(4608->hC, 1) + LayerNorm(hC) (hC = 72/72/96/96/144/192)"]
-        MAIN["主路 tcm: 4 个 ConvNeXtLikeBlock (k=7, 19, 31, 59) -> 4 头 StableTransformerEncoderLayer"]
-        V4B["V4 旁路 local_tcm (AdaptiveLocalContext1d): DWConv(k=9/5/3) -> MaskedBN1d -> GELU -> PWConv * res_scale"]
-        ADD["并联相加: tcm + local_tcm (热启动第 0 步 res_scale=0)"]
-        EXP["exp_dim_conv: Conv1d(hC->4608, 1) + 残差 skip"]
-        RED --> MAIN --> ADD
-        RED --> V4B --> ADD
-        ADD --> EXP
+        RED["red_dim_conv: Conv1d(4608->hC, 1) + LayerNorm(hC)"]
+        MAIN["主路 tcm: 4x ConvNeXt(k=7,19,31,59) + 4H TransformerEncoderLayer"]
+        V4B["V4 旁路 AdaptiveLocalContext1d: DWConv(k=9/5/3)->MaskedBN1d->GELU->PWConv*res_scale"]
+        ADD_HC["hC 维并联相加: tcm + local_tcm (热启动第 0 步 res_scale=0)"]
+        EXP["exp_dim_conv: Conv1d(hC->4608, 1)"]
+        ADD_SKIP["4608 维残差相加 (+): skip + exp_dim_conv"]
+        RED --> MAIN --> ADD_HC
+        RED --> V4B --> ADD_HC
+        ADD_HC --> EXP --> ADD_SKIP
     end
 
-    S7["7. MaskResample(stt) + MaskedGroupNorm: 最近邻上采样回 [B, 4608, T0]，追加进 outs"]
+    S7["7. MaskResample(stt) + MaskedGroupNorm: 还原 [B, 4608, T0]，append 回 outputs_1d"]
 
-    IN --> S1 --> S2 --> S3 --> S4 --> S5 --> RED
-    EXP --> S7
+    IN --> S1 --> S2 --> S3 --> S4 --> S5
+    S5 --> RED
+    S5 -->|"外层 4608 维 skip 残差"| ADD_SKIP
+    ADD_SKIP --> S7
 ```
 
-单 Stage 内部 7 步的关键实现细节（对应 `redimnet2/redimnet2.py`、`redimnet2/layers/blocks.py` 与 `redimnet2/layers/resblocks.py`）：
+单 Stage 内部 7 步的关键实现细节（对应 `redimnet2/redimnet2.py`、`redimnet2/layers/redim_structural.py`、`redimnet2/layers/blocks.py` 与 `redimnet2/layers/resblocks.py`）：
 
-1. **`weigth1d` 多尺度读取**：随着 Stage 推进，输入路数 `N` 依次为 `1, 2, 3, 4, 5, 6`（`stage0` 仅读 `stem` 1 路，不需学习权重；`stage1..5` 对每路特征的 4,608 个通道学习独立加权系数）。
+1. **`weigth1d` 多尺度读取**：`weigth1d` 为上游源码保留的类名拼写（非笔误）。它把可学习参数 `w`（形状 `[1, N, 4608, 1]`）沿路径维做 `softmax`，再对 `outputs_1d` 中前 `N` 路历史特征逐通道加权求和；随着 Stage 推进，输入路数 `N` 依次为 `1, 2, 3, 4, 5, 6`（`stage0` 仅读 `stem` 1 路，不学习权重；`stage1..5` 对 4,608 个通道分别学习路径权重）。
 2. **`MaskedTo2d` 与 `ZeroInitFreqEncoder`**：将 `[B, 4608, T₀]` 重塑为进入本级时的 `[B, c, f, T₀]`。V4 把频域位置编码直接挂在 `MaskedTo2d` 内部作为子属性 `fpe`，执行 `x + gate * freq_emb`，从而不改变外层 `stage{i}` 的顺序键位。
 3. **`MaskDownConv2d` 时频联合下采样**：因为入口特征的时间长度恒为 `T₀`，卷积核与步长直接取 `(sf, stt)`（`sf` 是本级频域增量步长，`stt` 是截至本级的**累积时间步长**），一步把时间降到 `T₀ / stt`、频率降到 `f / sf`，同时把通道数映射到 `sf × c × conv_exp`。
-4. **`ResBasicBlock` 与 `conv_exp` 通道回收**：每个 Stage 串联 `3, 4, 5, 5, 4, 3` 个 `ResBasicBlock`。每个块包含两组 `分组 3×3 卷积 + 1×1 逐点卷积 + MaskedBatchNorm2d` 与 `ReLU`（B6 默认 `group_divisor=1`，即 `3×3` 卷积为深度可分离形式 `groups=outc`）。当 `conv_exp != 1` 时，块尾追加一层 `Conv2d(int(c*conv_exp)→c, 1×1) + MaskedBatchNorm2d(c)`，把通道数准确压回 `c`。
+4. **`ResBasicBlock` 与 `conv_exp` 通道回收**：每个 Stage 串联 `3, 4, 5, 5, 4, 3` 个 `ResBasicBlock`。B6 采用 `block_2d_type=basic_resnet`（`use_fwSE=False`，无频率维 SE 模块）和 `group_divisor=1`（`3×3` 卷积为深度卷积 `groups=outc`），块内真实前向顺序为 **`DW 3×3 → PW 1×1 → ReLU → MaskedBN2d(bn1) → DW 3×3 → PW 1×1 → MaskedBN2d(bn2) → (+skip) → ReLU`**（注意第一段是**先 `ReLU` 后 `bn1`**）。当 `conv_exp != 1` 时，块尾追加一层 `Conv2d(int(c*conv_exp)→c, 1×1) + MaskedBatchNorm2d(c)`，把通道数准确压回 `c`。
 5. **`MaskedTo1d` 无损展平**：把 `[B, c, f, T₀/stt]` 展平为 `[B, c×f, T₀/stt]`，准备送入 1D 时间建模模块。
-6. **`TimeContextBlock1d`（及 V4 旁路）**：先把 `4,608` 维压到低维瓶颈 `hC`（`[72, 72, 96, 96, 144, 192]`），主路过 4 个多尺度 `ConvNeXtLikeBlock`（核长固定为 `k=7, 19, 31, 59`）加 1 个 4 头 `StableTransformerEncoderLayer`；V4 并联接入 `AdaptiveLocalContext1d` 局部短窗分支，相加后再经 `Conv1d(hC→4608, 1)` 升维并与输入做残差相加。
-7. **`MaskResample(stt) + MaskedGroupNorm`**：把 `[B, 4608, T₀/stt]` 的时间维沿最近邻放大 `stt` 倍回到 `T₀`，经带掩码组归一化后放回特征列表 `outs`。
+6. **`TimeContextBlock1d`（及 V4 旁路与 `B6-Large` 对比）**：入口 4,608 维特征先保留外层残差 `skip`，同时经 `red_dim_conv`（`Conv1d(4608→hC, 1) + LayerNorm(hC)`）压到低维瓶颈 `hC`（`[72, 72, 96, 96, 144, 192]`）。主路 `tcm`（`block_1d_type=conv+att`）依次过 4 个多尺度 `ConvNeXtLikeBlock`（核长固定 `k=7, 19, 31, 59`）与 1 个 4 头 **`TransformerEncoderLayer`**（Post-LN，无 RoPE、无 QK-Norm）；V4 并联接入 `AdaptiveLocalContext1d`（`DWConv → MaskedBN1d → GELU → PWConv * res_scale`）短窗分支，在 `hC` 维相加后经 `exp_dim_conv`（`Conv1d(hC→4608, 1)`）升回 4,608 维，并与外层 `skip` 相加。作为对照，**`B6-Large`** 使用 `v2_conv+att`（`TimeContextBlock1dV2`），主路卷积核按步幅原生缩放（`[7,19,31,59] → [5,11,17,31] → [3,5,9,15]`，物理感受野恒定约 `0.60 s`），注意力层同步换用带时间维旋转位置编码（RoPE）的 **`TransformerEncoderLayerV2`**。
+7. **`MaskResample(stt) + MaskedGroupNorm`**：把 `[B, 4608, T₀/stt]` 的时间维沿最近邻放大 `stt` 倍回到 `T₀`，经带掩码组归一化后追加进 `outputs_1d`。
 
 ### 3.4 三代配置与实测精确参数表
 
@@ -223,7 +234,7 @@ flowchart TD
 | `AdaptiveLocalContext1d` | 6 个 `stage{0..5}` 各自的 `TimeContextBlock1d.local_tcm` | `42` | `+93,024` | 每级 7 张量（`dwconv` 权偏 + `MaskedBN1d` 权偏 + `pwconv` 权偏 + 零初始化 `res_scale`）；6 级依次为 `6,192 + 6,192 + 10,176 + 10,176 + 21,888 + 38,400` |
 | **新增总计** | — | **`55`** | **`+121,640`** | 占总参 `+0.98%`，零键位平移 |
 
-> **与最终权重反查的边界说明**：按 [24 号总账第 7 节](24-V4全系统红队修复与B6vNext发布总账.md) 对最终主冠军权重的反查，训练结束后 `fpe.gate` 实测幅值约 `±0.001–0.005`、`local_tcm.res_scale` 约 `±0.001–0.004`，幅度很小；因此 V4 相对 V3.2 的整体性能提升为架构、数据提纯、增强与训练配方的联合效果，独立架构净贡献仍待单变量消融确认。
+> **与最终权重反查的边界说明**：按 [24 号总账第 7 节](24-V4全系统红队修复与B6vNext发布总账.md) 及主冠军权重 `v4_b6vnext_soup_60ep4_40ep3_exactbn.pt` 的实测反查，训练结束后全部 6 级 `fpe.gate` 满足 `|gate| <= 0.0046`（实测极值 `0.00456`）、`local_tcm.res_scale` 满足 `|res_scale| <= 0.0041`（实测极值 `0.00408`），幅度很小；因此 V4 相对 V3.2 的整体性能提升为架构、数据提纯、增强与训练配方的联合收益，新分支的独立架构净贡献仍待单变量消融确认。
 
 ### 3.5 6-Stage 逐层配置与四档时长实测张量流
 
@@ -265,7 +276,7 @@ flowchart TD
 
 `64 × 72 = 128 × 36 = 256 × 18 = 512 × 9 = 4,608`
 
-（在 `B6-Large` 中则是 `96 × 80 = 192 × 40 = 384 × 20 = 768 × 10 = 7,680`。）正是因为这个乘积守恒，所有 Stage 展平回 1D 后通道数完全一致，无需任何投影就能直接装进同一个 `outs` 列表里做跨层 `weigth1d` 加权求和；也无需额外计算就能在下一级里无损折回对应的 2D 频带网格。
+（在 `B6-Large` 中则是 `96 × 80 = 192 × 40 = 384 × 20 = 768 × 10 = 7,680`。）正是因为这个乘积守恒，所有 Stage 展平回 1D 后通道数完全一致，无需任何投影就能直接装进同一个 `outputs_1d` 特征池里做跨层 `weigth1d` 加权求和；也无需额外计算就能在下一级里无损折回对应的 2D 频带网格。
 
 #### 3.6.2 为什么 `0.25 s` 短句在 `stage4/5` 会遇到 `89.8%` 补零，以及 V4 怎么解决
 
@@ -273,7 +284,7 @@ flowchart TD
 - 一段 `0.25 s` 语音经过 `TFMelBanks` 得到 `24` 帧，到了 `stage4` 和 `stage5`（累积时间步长 `stt=4`，每帧代表 `40 ms`）时，整个时间序列**只剩 `6` 帧**。
 - 原版 `TimeContextBlock1d` 主路里的第 4 个 `ConvNeXtLikeBlock` 卷积核长度固定为 `k=59`（且 `padding=same`），在 `stt=4` 时对应 `2.36 s` 的物理窗口。把这个 `59` 格长的卷积核居中压在只有 `6` 帧的序列上，每帧有效采样只有 `6` 个位置，其余 `53` 个位置全是补零，**补零占比高达 `53 / 59 = 89.8%`**。
 - **V4 `B6-vNext` 的解法（热启动兼容）**：在不改动原有 4 个大核键位的前提下，在每个 `TimeContextBlock1d` 里并联一条 `AdaptiveLocalContext1d`（`local_tcm`）深度可分离短窗分支，按累积步幅 `stt` 动态定核——`stt=1 → k=9 (90 ms)`、`stt=2 → k=5 (100 ms)`、`stt=4 → k=3 (120 ms)`。这样哪怕在 `0.25 s` 的 `stage4/5`（6 帧）上，局部核 `k=3` 也能完整落在真实语音帧内。
-- **V4 `B6-Large` 的解法（从头训练）**：启用 `block_1d_type=v2_conv+att`，直接进入 `TimeContextBlock1dV2`，通过 `_scale_kernels_by_stride(time_stride)` 把主路 4 个核 `[7, 19, 31, 59]` 按 `stt` 等比缩小为奇数核，不再需要额外旁路（因此 `b6_large_config` 默认 `adaptive_tcm=False`）。
+- **V4 `B6-Large` 的解法（从头训练）**：启用 `block_1d_type=v2_conv+att`，直接进入 `TimeContextBlock1dV2`，通过 `_scale_kernels_by_stride(time_stride)` 将主路 4 个卷积核按步幅原生缩放为奇数核：`stt=1` 保持 `[7, 19, 31, 59]`（最大物理窗 `0.59 s`）、`stt=2` 缩至 `[5, 11, 17, 31]`（`0.62 s`）、`stt=4` 缩至 `[3, 5, 9, 15]`（`0.60 s`），在三级步幅下把最长物理感受野恒定在约 `0.60 s`，不再需要额外短窗旁路（`b6_large_config` 默认 `adaptive_tcm=False`）；同时主路注意力层由不带位置编码的 `TransformerEncoderLayer` 换为带时间维旋转位置编码（RoPE）的 `TransformerEncoderLayerV2`。
 
 #### 3.6.3 前端 `fix_mel_grid` 与 `Gated CMN`
 
